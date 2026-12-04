@@ -1,2 +1,6 @@
+# Rust 1.100 links crt1-reactor.o into wasm32-wasip1 cdylibs, whose _initialize
+# clashes with the one from proxy_wasm::main!, which must be the one that runs.
+# build.rs adds back the search path for the bundled libc this also drops.
+# https://github.com/proxy-wasm/proxy-wasm-rust-sdk/issues/388
 [target.wasm32-wasip1]
-rustflags = ["-C", "link-args=--allow-undefined"]
+rustflags = ["-C", "link-args=--allow-undefined", "-C", "link-self-contained=no"]

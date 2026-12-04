@@ -1,5 +1,5 @@
 # Stage 1: Build the Rust WASM plugin
-FROM rust:1.93-alpine AS builder
+FROM rust:1.100.0-alpine AS builder
 
 RUN apk add --no-cache musl-dev
 
@@ -9,7 +9,8 @@ WORKDIR /build
 RUN rustup target add wasm32-wasip1
 
 # Copy Cargo files
-COPY Cargo.toml ./
+COPY Cargo.toml build.rs ./
+COPY .cargo/ ./.cargo/
 
 # Copy source code
 COPY src/ ./src/

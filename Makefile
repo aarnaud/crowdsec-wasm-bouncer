@@ -8,7 +8,7 @@ install-deps:
 	rustup target add wasm32-wasip1
 
 # Build the WASM module
-crowdsec_wasm_bouncer.wasm: Cargo.toml src/lib.rs src/config.rs src/plugin.rs src/http.rs
+crowdsec_wasm_bouncer.wasm: Cargo.toml build.rs .cargo/config.toml src/lib.rs src/config.rs src/plugin.rs src/http.rs
 	cargo build --target wasm32-wasip1 --release
 
 # Clean build artifacts
