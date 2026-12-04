@@ -18,6 +18,7 @@ Verdict is keyed off the request URI: anything containing "block" gets a 403.
 
 import http.server
 import os
+import threading
 import time
 
 DELAY_SECONDS = float(os.environ.get("APPSEC_DELAY_MS", "800")) / 1000.0
@@ -44,4 +45,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class EagerOrigin(http.server.BaseHTTPRequestHandler):
+    """An origin that answers 405 as soon as it has the headers, without waiting for
+    the body, as many routers do for a method they do not serve."""
+
+    protocol_version = "HTTP/1.1"
+
+    def do_POST(self):
+        self.send_response(405)
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.flush()
+        # Keep reading for a while, so that closing does not reset the connection
+        self.connection.settimeout(5)
+        try:
+            while self.rfile.read1(65536):
+                pass
+        except OSError:
+            pass
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+eager = http.server.ThreadingHTTPServer(("0.0.0.0", 8080), EagerOrigin)
+threading.Thread(target=eager.serve_forever, daemon=True).start()
 http.server.ThreadingHTTPServer(("0.0.0.0", 7422), Handler).serve_forever()

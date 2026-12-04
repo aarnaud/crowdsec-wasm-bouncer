@@ -674,6 +674,40 @@ fi
 echo ""
 
 # -----------------------------------------------------------
+# Origin answers before the body ends
+# -----------------------------------------------------------
+# The origin can answer while the request body is still arriving, before AppSec has
+# been asked at all. Its response must wait for the verdict. A challenge submission
+# is only valid whole, so envoy-slowappsec holds it (hold_challenge_requests)
+echo ""
+echo -e "${YELLOW}=== Origin Answers Before The Body Ends ===${NC}"
+echo ""
+
+# Sends a body in two parts, two seconds apart, and prints the response status
+slow_post() {
+    { printf 'a=1'; sleep 2; printf '&b=2'; } |
+        curl -s -o /dev/null -w '%{http_code}' -m 20 -X POST -T - "$@" 2>/dev/null || true
+}
+
+for proto in --http1.1 --http2-prior-knowledge; do
+    assert_equals "$proto: early origin response does not beat a block" 403 \
+        "$(slow_post $proto "$ENVOY_SLOW_URL/eager?block=1")"
+    assert_equals "$proto: early origin response passes once allowed" 405 \
+        "$(slow_post $proto "$ENVOY_SLOW_URL/eager")"
+    assert_equals "$proto: slow challenge submission gets the AppSec verdict" 403 \
+        "$(slow_post $proto "$ENVOY_SLOW_URL/crowdsec-internal/challenge/submit?block=1")"
+    # Once allowed, the origin response that was waiting is released
+    assert_equals "$proto: challenge response is released once allowed" 405 \
+        "$(slow_post $proto "$ENVOY_SLOW_URL/crowdsec-internal/challenge/submit")"
+    # A response with a body must stay held too: allow_on_headers_stop_iteration
+    # stops pausing the headers from holding what follows them
+    assert_equals "$proto: block holds a response body" 403 \
+        "$(curl $proto -s -o /dev/null -w '%{http_code}' -m 20 "$ENVOY_SLOW_URL/bytes/100000?block=1")"
+    assert_equals "$proto: allowed response body arrives whole" "200 100000" \
+        "$(curl $proto -s -o /dev/null -w '%{http_code} %{size_download}' -m 20 "$ENVOY_SLOW_URL/bytes/100000")"
+done
+
+# -----------------------------------------------------------
 # Results
 # -----------------------------------------------------------
 echo "============================================="
