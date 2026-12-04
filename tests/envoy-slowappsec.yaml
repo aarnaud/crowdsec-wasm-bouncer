@@ -24,6 +24,14 @@ static_resources:
                       domains: ["*"]
                       routes:
                         - match:
+                            prefix: "/eager"
+                          route:
+                            cluster: eager_origin
+                        - match:
+                            prefix: "/crowdsec-internal/"
+                          route:
+                            cluster: eager_origin
+                        - match:
                             prefix: "/"
                           route:
                             cluster: backend_service
@@ -34,6 +42,8 @@ static_resources:
                       type_url: type.googleapis.com/envoy.extensions.filters.http.wasm.v3.Wasm
                       value:
                         config:
+                          # Required by hold_challenge_requests
+                          allow_on_headers_stop_iteration: true
                           vm_config:
                             runtime: "envoy.wasm.runtime.v8"
                             code:
@@ -58,6 +68,7 @@ static_resources:
                                     "async_mode": false,
                                     "cluster": "crowdsec_appsec",
                                     "forward_body": true,
+                                    "hold_challenge_requests": true,
                                     "max_body_size_kb": 64
                                   }
                                 }
@@ -79,6 +90,20 @@ static_resources:
                   address:
                     socket_address:
                       address: backend
+                      port_value: 8080
+
+    - name: eager_origin
+      connect_timeout: 5s
+      type: STRICT_DNS
+      lb_policy: ROUND_ROBIN
+      load_assignment:
+        cluster_name: eager_origin
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: slow-appsec
                       port_value: 8080
 
     - name: crowdsec_lapi

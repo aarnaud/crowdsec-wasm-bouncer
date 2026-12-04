@@ -29,6 +29,24 @@ effects (writes, uploads, anything non-idempotent) still reach the backend. Requ
 whose body arrives with the headers, and all header-only checks, are blocked before the
 request is forwarded.
 
+### Origins that answer before the body ends
+
+An origin may respond while the request body is still arriving (typically a 404 or
+405). The filter then asks AppSec with the part of the body received so far and holds
+the response until the verdict. Envoy stops delivering the body at that point, so the
+rest cannot be inspected.
+
+**Bot-detection challenges need the request held.** A challenge submission
+(`/crowdsec-internal/*`) is only valid whole, and the origin knows nothing about that
+path. Otherwise a submission sent slowly can be answered by the origin, or reach AppSec
+truncated, and the visitor sees "Verification failed". Set both:
+
+- `"hold_challenge_requests": true` in the `appsec` section of this filter's config
+- `allow_on_headers_stop_iteration: true` in the Envoy wasm plugin `config`
+
+Never set the first without the second: those requests would hang. Only challenge paths
+are held, other requests stream as before and no buffer filter is needed.
+
 ### Body inspection is capped
 
 Only the first `max_body_size_kb` of a body is sent to AppSec — a deliberate DoS control,
