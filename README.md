@@ -111,6 +111,26 @@ other decision types (including `captcha`) are synced-but-ignored rather than tr
 hard blocks, and are logged when seen. Range decisions are capped at 4096 per address
 family.
 
+### LAPI sync diagnostics
+
+Each dispatch failure or completed response emits one `LAPI sync` summary.
+It includes `mode` (full or incremental), `outcome` (success, partial or failed),
+`error`, HTTP `status`, response `bytes`, `limit_bytes` and `duration_ms` from
+dispatch through processing. A dispatch failure has status and size zero.
+
+The `new_` and `deleted_` fields count valid inputs by family and scope
+(`ip4`, `ip6`, `range4`, `range6`) after filtering. `applied` counts added
+or refreshed decisions written successfully, including duplicate updates.
+`capped` counts the unprocessed tail after the first range over the family cap.
+Malformed addresses or ranges, cap overflow, write errors and CAS conflicts
+mark a sync partial. Elapsed bans, unsupported entries and fallback TTLs have
+separate counters and do not by themselves mark a sync partial.
+
+`last_success_ms` is the most recent complete sync time shared by all workers
+in Unix milliseconds, or zero before the first success. A partial response
+can still update some bans. These diagnostics leave startup and enforcement
+behavior unchanged.
+
 ## Project Structure
 
 - `lib.rs` - Main entry point and exports
