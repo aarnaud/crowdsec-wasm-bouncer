@@ -44,6 +44,9 @@ jobs:
       - name: Build WASM
         run: cargo build --target wasm32-wasip1 --release
 
+      - name: Overlapping LAPI decisions
+        run: node --test tests/overlapping-decisions.mjs
+
       - name: Start services
         run: make docker-up
 
