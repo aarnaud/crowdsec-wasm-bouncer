@@ -1,13 +1,15 @@
 use proxy_wasm::traits::*;
 use proxy_wasm::types::*;
+
 use serde::Deserialize;
+use std::net::IpAddr;
 use std::time::Duration;
 use std::time::UNIX_EPOCH;
 
 use crate::config::Config;
 use crate::http::CrowdSecHttpContext;
-use crate::http::{encode_range, split_expiry, with_expiry};
-use crate::http::{IP_DECISION_PREFIX, RANGES_V4_KEY, RANGES_V6_KEY};
+use crate::http::{encode_range, ip_bans, ip_key, split_expiry, with_expiry};
+use crate::http::{RANGES_V4_KEY, RANGES_V6_KEY};
 use crate::http::{RANGE_V4_RECORD, RANGE_V6_RECORD};
 
 #[derive(Deserialize)]
@@ -19,7 +21,18 @@ struct DecisionsResponse {
 }
 
 #[derive(Deserialize)]
+enum Origin {
+    #[serde(rename = "lists")]
+    Lists,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
 struct Decision {
+    #[serde(default)]
+    id: i64,
+    origin: Option<Origin>,
     #[serde(rename = "type")]
     decision_type: String,
     scope: String,
@@ -30,6 +43,108 @@ struct Decision {
     // address permanently.
     #[serde(default)]
     duration: String,
+}
+
+#[derive(Debug, PartialEq)]
+enum Target {
+    IP(IpAddr),
+    Range(bool, Vec<u8>),
+    ScopeMismatch,
+    Invalid,
+    Unsupported,
+}
+
+impl Decision {
+    fn classify(&self) -> Target {
+        let ip_scope = self.scope.eq_ignore_ascii_case("ip");
+        if !ip_scope && !self.scope.eq_ignore_ascii_case("range") {
+            return Target::Unsupported;
+        }
+
+        let (address, prefix) = match self.value.split_once('/') {
+            Some((address, prefix)) => {
+                if !prefix.bytes().all(|b| b.is_ascii_digit()) {
+                    return Target::Invalid;
+                }
+                let Ok(bits) = prefix.parse::<u8>() else {
+                    return Target::Invalid;
+                };
+                (address, Some(bits))
+            }
+            None => (self.value.as_str(), None),
+        };
+        let Ok(ip) = address.parse::<IpAddr>() else {
+            return Target::Invalid;
+        };
+        let width = if ip.is_ipv4() { 32 } else { 128 };
+        let bits = prefix.unwrap_or(width);
+        if bits == width {
+            return Target::IP(ip);
+        }
+        if bits > width {
+            return Target::Invalid;
+        }
+        // Only blocklists are known to ship whole networks under the Ip scope
+        if ip_scope && !matches!(self.origin, Some(Origin::Lists)) {
+            return Target::ScopeMismatch;
+        }
+        match encode_range(&self.value) {
+            Some((v6, cidr)) => Target::Range(v6, cidr),
+            None => Target::Invalid,
+        }
+    }
+
+    // LAPI IDs are positive. Keep distinct forms independent on streams without IDs
+    fn host_id(&self) -> i64 {
+        if self.id > 0 {
+            self.id
+        } else if self.scope.eq_ignore_ascii_case("range") {
+            -2
+        } else if self.value.contains('/') {
+            -1
+        } else {
+            0
+        }
+    }
+}
+
+#[derive(Default)]
+struct ScopeWarnings {
+    corrected: usize,
+    skipped: usize,
+}
+
+impl ScopeWarnings {
+    fn classify(&mut self, decision: &Decision) -> Target {
+        let target = decision.classify();
+        match target {
+            Target::Range(..) if decision.scope.eq_ignore_ascii_case("ip") => self.corrected += 1,
+            Target::ScopeMismatch => self.skipped += 1,
+            _ => {}
+        }
+        target
+    }
+}
+
+// One shared read per request, even when several independent bans cover the host
+fn update_ip_bans(existing: &[u8], decision: &Decision, now: u64, expiry: Option<u64>) -> Vec<u8> {
+    let id = decision.host_id();
+    let mut out = Vec::with_capacity(existing.len() + 20 + decision.scenario.len());
+    let mut append = |until: u64, id: i64, reason: &[u8]| {
+        out.extend_from_slice(&until.to_be_bytes());
+        out.extend_from_slice(&id.to_be_bytes());
+        out.extend_from_slice(&(reason.len() as u32).to_be_bytes());
+        out.extend_from_slice(reason);
+    };
+    for (until, other, reason) in ip_bans(existing) {
+        if until > now && other != id {
+            append(until, other, reason);
+        }
+    }
+    if let Some(until) = expiry {
+        append(until, id, decision.scenario.as_bytes());
+    }
+    out
 }
 
 /// Hard cap on the LAPI decisions-stream response body read per sync tick.
@@ -48,7 +163,8 @@ const MAX_RANGE_DECISIONS: usize = 4096;
 /// independently believes it is the first and pulls the entire decision set, so an
 /// 8-worker proxy does eight full syncs on every start. Only set once the sync actually
 /// succeeds, so a failed pull is retried instead of leaving the bouncer empty.
-const STARTUP_DONE_KEY: &str = "crowdsec_startup_done";
+/// A new key forces a full pull when upgrading from the single-ban IP format
+const STARTUP_DONE_KEY: &str = "crowdsec_startup_done_ip3";
 
 /// Applied when a decision's duration is missing or unparseable. Dropping the decision
 /// would fail open, and treating it as permanent is the bug this replaces, so bound it.
@@ -218,6 +334,26 @@ impl CrowdSecPlugin {
         }
     }
 
+    fn update_ip(&self, ip: IpAddr, decision: &Decision, now: u64, expiry: Option<u64>) -> bool {
+        let key = ip_key(ip);
+        let (existing, cas) = self.get_shared_data(&key);
+        if existing.is_none() && expiry.is_none() {
+            return true;
+        }
+        let bans = update_ip_bans(
+            existing.as_deref().unwrap_or_default(),
+            decision,
+            now,
+            expiry,
+        );
+        let value = (!bans.is_empty()).then_some(bans.as_slice());
+        if let Err(e) = self.set_shared_data(&key, value, cas) {
+            log::error!("failed to update IP decision for {}: {:?}", ip, e);
+            return false;
+        }
+        true
+    }
+
     /// Apply additions and removals to a packed range blob in shared data. Records are
     /// fixed-width, so add/remove is a byte-slice comparison with no parsing.
     /// Apply additions and removals to a packed range blob in shared data.
@@ -375,6 +511,22 @@ impl Context for CrowdSecPlugin {
         let mut v4_remove = Vec::new();
         let mut v6_remove = Vec::new();
         let mut applied = 0;
+        let mut warnings = ScopeWarnings::default();
+
+        // A replacement in the same delta must survive deletion of the old ban
+        for d in &deleted {
+            if !d.decision_type.eq_ignore_ascii_case("ban") {
+                continue;
+            }
+            match warnings.classify(d) {
+                Target::IP(ip) => {
+                    self.update_ip(ip, d, now, None);
+                }
+                Target::Range(true, cidr) => v6_remove.push(cidr),
+                Target::Range(false, cidr) => v4_remove.push(cidr),
+                Target::Invalid | Target::Unsupported | Target::ScopeMismatch => {}
+            }
+        }
 
         for d in &new {
             // Only "ban" is enforceable here. A captcha decision has no challenge flow on
@@ -406,48 +558,36 @@ impl Context for CrowdSecPlugin {
             };
             let expires_at = now.saturating_add(ttl_ms as u64);
 
-            match d.scope.to_lowercase().as_str() {
-                "ip" => {
-                    let key = format!("{}{}", IP_DECISION_PREFIX, d.value);
-                    let reason = format!("{}_{}", d.decision_type, d.scenario);
-                    let value = with_expiry(expires_at, reason.as_bytes());
-                    let _ = self.set_shared_data(&key, Some(&value), None);
-                    applied += 1;
-                }
-                "range" => match encode_range(&d.value) {
-                    Some((is_v6, cidr)) => {
-                        let record = with_expiry(expires_at, &cidr);
-                        if is_v6 {
-                            v6_add.push(record);
-                        } else {
-                            v4_add.push(record);
-                        }
+            match warnings.classify(d) {
+                Target::IP(ip) => {
+                    if self.update_ip(ip, d, now, Some(expires_at)) {
                         applied += 1;
                     }
-                    None => log::warn!("Skipping unparseable range decision: {}", d.value),
-                },
-                other => log::info!(
+                }
+                Target::Range(is_v6, cidr) => {
+                    let record = with_expiry(expires_at, &cidr);
+                    if is_v6 {
+                        v6_add.push(record);
+                    } else {
+                        v4_add.push(record);
+                    }
+                    applied += 1;
+                }
+                Target::ScopeMismatch => {}
+                Target::Invalid => log::warn!("Skipping invalid IP or range decision: {}", d.value),
+                Target::Unsupported => log::info!(
                     "Ignoring decision with unsupported scope {} for {}",
-                    other,
+                    d.scope,
                     d.value
                 ),
             }
         }
 
-        // Removals apply regardless of type: whatever the decision was, it is over.
-        for d in &deleted {
-            match d.scope.to_lowercase().as_str() {
-                "ip" => {
-                    let key = format!("{}{}", IP_DECISION_PREFIX, d.value);
-                    let _ = self.set_shared_data(&key, None, None);
-                }
-                "range" => match encode_range(&d.value) {
-                    Some((true, cidr)) => v6_remove.push(cidr),
-                    Some((false, cidr)) => v4_remove.push(cidr),
-                    None => {}
-                },
-                _ => {}
-            }
+        if warnings.corrected + warnings.skipped > 0 {
+            log::warn!(
+                "Ip-scoped subnets in sync: treated {} from lists as ranges, skipped {} from other or missing origins",
+                warnings.corrected, warnings.skipped
+            );
         }
 
         self.update_range_blob(RANGES_V4_KEY, RANGE_V4_RECORD, &v4_add, &v4_remove, now);
@@ -605,6 +745,110 @@ impl RootContext for CrowdSecPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ban(scope: &str, value: &str) -> Decision {
+        Decision {
+            id: 0,
+            origin: None,
+            scope: scope.to_string(),
+            value: value.to_string(),
+            scenario: "test".to_string(),
+            decision_type: "ban".to_string(),
+            duration: "1h".to_string(),
+        }
+    }
+
+    #[test]
+    fn host_prefixes_share_the_canonical_exact_key() {
+        for (host, cidr) in [
+            ("192.0.2.99", "192.0.2.99/32"),
+            ("2001:db8::1", "2001:0DB8:0:0:0:0:0:1/128"),
+        ] {
+            for scope in ["iP", "Range"] {
+                let Target::IP(ip) = ban(scope, cidr).classify() else {
+                    panic!("expected an exact match for {cidr}");
+                };
+                assert_eq!(ip_key(ip), format!("ip3:{host}"));
+                assert_eq!(ban("Ip", host).classify(), Target::IP(ip));
+            }
+        }
+    }
+
+    #[test]
+    fn only_list_origins_can_supply_subnets_under_ip() {
+        let mut warnings = ScopeWarnings::default();
+        for (alias, network) in [
+            ("192.0.2.99/24", "192.0.2.0/24"),
+            ("2001:db8::1/32", "2001:db8::/32"),
+            ("10.0.0.1/0", "0.0.0.0/0"),
+            ("::1/0", "::/0"),
+        ] {
+            let expected = warnings.classify(&ban("Range", network));
+            assert!(matches!(expected, Target::Range(..)));
+            let mut decision = ban("iP", alias);
+            assert_eq!(warnings.classify(&decision), Target::ScopeMismatch);
+            decision.origin = Some(Origin::Other);
+            assert_eq!(warnings.classify(&decision), Target::ScopeMismatch);
+            decision.origin = Some(Origin::Lists);
+            assert_eq!(warnings.classify(&decision), expected);
+        }
+        assert_eq!(warnings.corrected, 4);
+        assert_eq!(warnings.skipped, 8);
+    }
+
+    #[test]
+    fn invalid_cidrs_never_become_host_bans() {
+        for value in [
+            "192.0.2.1/33",
+            "::/129",
+            "bad/24",
+            "192.0.2.1/",
+            "::/+0",
+            "::1/2/3",
+            "1.2.3.4::/0",
+            "bad",
+            "192.0.2.1/+32",
+            "::/256",
+        ] {
+            let mut decision = ban("ip", value);
+            decision.origin = Some(Origin::Lists);
+            assert_eq!(decision.classify(), Target::Invalid, "{value}");
+        }
+        assert_eq!(ban("Country", "10.0.0.0/8").classify(), Target::Unsupported);
+    }
+
+    #[test]
+    fn host_aliases_without_ids_can_be_deleted_independently() {
+        let bare = ban("Ip", "192.0.2.1");
+        let host = ban("Ip", "192.0.2.1/32");
+        let range = ban("Range", "192.0.2.1/32");
+        let data = update_ip_bans(&[], &bare, 0, Some(10));
+        let data = update_ip_bans(&data, &host, 0, Some(20));
+        let data = update_ip_bans(&data, &range, 0, Some(30));
+        let data = update_ip_bans(&data, &host, 1, None);
+        let mut bans = ip_bans(&data);
+        assert_eq!(bans.next().unwrap().0, 10);
+        assert_eq!(bans.next().unwrap().0, 30);
+        assert_eq!(bans.next(), None);
+        assert!(update_ip_bans(&data, &range, 10, None).is_empty());
+    }
+
+    #[test]
+    fn exact_bans_refresh_and_expire_by_decision_id() {
+        let mut first = ban("Ip", "2001:db8::1/128");
+        first.id = 1;
+        let mut second = ban("Ip", "2001:db8::1/128");
+        second.id = 2;
+        let data = update_ip_bans(&[], &first, 0, Some(10));
+        let data = update_ip_bans(&data, &second, 0, Some(20));
+        let data = update_ip_bans(&data, &first, 1, Some(30));
+        assert_eq!(ip_bans(&data).count(), 2);
+        let data = update_ip_bans(&data, &second, 2, None);
+        assert_eq!(ip_bans(&data).collect::<Vec<_>>(), [(30, 1, &b"test"[..])]);
+        for len in 0..data.len() {
+            assert!(ip_bans(&data[..len]).next().is_none());
+        }
+    }
 
     #[test]
     fn test_parse_go_duration_typical_lapi_values() {
