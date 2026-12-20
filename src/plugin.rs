@@ -1,6 +1,8 @@
 use proxy_wasm::traits::*;
 use proxy_wasm::types::*;
+
 use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use std::time::UNIX_EPOCH;
 
@@ -123,6 +125,63 @@ pub struct CrowdSecPlugin {
     pending_startup: bool,
 }
 
+struct RangeUpdate {
+    blob: Vec<u8>,
+    dropped: usize,
+    capped: bool,
+}
+
+// Keep the original order in the vector. The indexes borrow normalized CIDRs
+// from the input buffers, so refreshing a lifetime never changes the key
+fn merge_range_records(
+    existing: &[u8],
+    record_size: usize,
+    add: &[Vec<u8>],
+    remove: &[Vec<u8>],
+    now: u64,
+) -> RangeUpdate {
+    let removals: HashSet<_> = remove.iter().map(Vec::as_slice).collect();
+    let mut records = Vec::with_capacity(existing.len() / record_size);
+    for record in existing.chunks_exact(record_size) {
+        if let Some((expiry, cidr)) = split_expiry(record) {
+            if expiry > now && !removals.contains(cidr) {
+                records.push(record);
+            }
+        }
+    }
+    drop(removals);
+    let dropped = existing.len() / record_size - records.len();
+    let mut capped = false;
+    if !add.is_empty() {
+        let mut positions =
+            HashMap::with_capacity((records.len() + add.len()).min(MAX_RANGE_DECISIONS));
+        for (index, record) in records.iter().enumerate() {
+            if let Some((_, cidr)) = split_expiry(record) {
+                positions.entry(cidr).or_insert(index);
+            }
+        }
+        for record in add {
+            let Some((_, cidr)) = split_expiry(record) else {
+                continue;
+            };
+            if let Some(&index) = positions.get(cidr) {
+                records[index] = record.as_slice();
+            } else if records.len() >= MAX_RANGE_DECISIONS {
+                capped = true;
+                break;
+            } else {
+                positions.insert(cidr, records.len());
+                records.push(record.as_slice());
+            }
+        }
+    }
+    RangeUpdate {
+        blob: records.concat(),
+        dropped,
+        capped,
+    }
+}
+
 impl CrowdSecPlugin {
     pub fn new() -> Self {
         Self {
@@ -218,15 +277,7 @@ impl CrowdSecPlugin {
         }
     }
 
-    /// Apply additions and removals to a packed range blob in shared data. Records are
-    /// fixed-width, so add/remove is a byte-slice comparison with no parsing.
-    /// Apply additions and removals to a packed range blob in shared data.
-    ///
-    /// Records are fixed-width, so add/remove is a byte-slice comparison with no parsing.
-    /// Identity is the CIDR part only, not the whole record: the same range re-sent with
-    /// a refreshed lifetime must replace the existing entry rather than accumulate beside
-    /// it. Expired records are dropped while the blob is being rewritten anyway - this
-    /// runs under the sync lock, so it is the one place with a single writer.
+    // An empty delta must leave both the blob and its CAS untouched
     fn update_range_blob(
         &self,
         key: &str,
@@ -238,46 +289,26 @@ impl CrowdSecPlugin {
         if add.is_empty() && remove.is_empty() {
             return;
         }
-        fn cidr_of(record: &[u8]) -> Option<&[u8]> {
-            split_expiry(record).map(|(_, cidr)| cidr)
-        }
-
         let (existing, cas) = self.get_shared_data(key);
-        let existing = existing.unwrap_or_default();
-        let mut records: Vec<&[u8]> = existing.chunks_exact(record_size).collect();
-
-        let before = records.len();
-        records.retain(|record| match split_expiry(record) {
-            Some((expires_at, cidr)) => {
-                expires_at > now && !remove.iter().any(|d| d.as_slice() == cidr)
-            }
-            None => false,
-        });
-        let dropped = before - records.len();
-
-        for record in add {
-            let cidr = match cidr_of(record) {
-                Some(c) => c,
-                None => continue,
-            };
-            if let Some(pos) = records.iter().position(|e| cidr_of(e) == Some(cidr)) {
-                // Same range, refreshed lifetime
-                records[pos] = record.as_slice();
-                continue;
-            }
-            if records.len() >= MAX_RANGE_DECISIONS {
-                log::error!(
-                    "Range decision cap ({}) reached for {}, dropping further ranges",
-                    MAX_RANGE_DECISIONS,
-                    key
-                );
-                break;
-            }
-            records.push(record.as_slice());
+        let RangeUpdate {
+            blob,
+            dropped,
+            capped,
+        } = merge_range_records(
+            existing.as_deref().unwrap_or_default(),
+            record_size,
+            add,
+            remove,
+            now,
+        );
+        if capped {
+            log::error!(
+                "Range decision cap ({}) reached for {}, dropping further ranges",
+                MAX_RANGE_DECISIONS,
+                key
+            );
         }
-
-        let count = records.len();
-        let blob: Vec<u8> = records.concat();
+        let count = blob.len() / record_size;
         if self.set_shared_data(key, Some(&blob), cas).is_err() {
             log::error!("Failed to update range blob {} (CAS conflict)", key);
         } else {
@@ -605,6 +636,156 @@ impl RootContext for CrowdSecPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    fn range_record(width: usize, id: usize, expiry: u64) -> Vec<u8> {
+        let text = if width == RANGE_V4_RECORD {
+            format!("10.{}.{}.1/24", id / 256, id % 256)
+        } else {
+            format!("2001:db8:{id:x}::1/48")
+        };
+        with_expiry(expiry, &encode_range(&text).unwrap().1)
+    }
+
+    // Retain the pre-index algorithm as an independent oracle for behavior and timing
+    fn linear_merge(
+        existing: &[u8],
+        width: usize,
+        add: &[Vec<u8>],
+        remove: &[Vec<u8>],
+        now: u64,
+    ) -> RangeUpdate {
+        let mut records: Vec<_> = existing.chunks_exact(width).collect();
+        let before = records.len();
+        records.retain(|record| {
+            let (expires, cidr) = split_expiry(record).unwrap();
+            expires > now && !remove.iter().any(|key| key == cidr)
+        });
+        let dropped = before - records.len();
+        let mut capped = false;
+        for record in add {
+            let Some((_, key)) = split_expiry(record) else {
+                continue;
+            };
+            if let Some(pos) = records
+                .iter()
+                .position(|row| split_expiry(row).unwrap().1 == key)
+            {
+                records[pos] = record;
+            } else if records.len() >= MAX_RANGE_DECISIONS {
+                capped = true;
+                break;
+            } else {
+                records.push(record);
+            }
+        }
+        RangeUpdate {
+            blob: records.concat(),
+            dropped,
+            capped,
+        }
+    }
+
+    #[test]
+    fn indexed_merge_preserves_order_expiry_and_normalized_identity() {
+        for width in [RANGE_V4_RECORD, RANGE_V6_RECORD] {
+            let row = |id, expiry| range_record(width, id, expiry);
+            let mut existing = [row(0, 10), row(1, 11), row(2, 20), row(3, 30)].concat();
+            existing.push(0);
+            let alias = if width == RANGE_V4_RECORD {
+                "10.0.1.254/24"
+            } else {
+                "2001:db8:1::ff/48"
+            };
+            let remove = vec![encode_range(alias).unwrap().1];
+            let add = vec![row(1, 50), row(2, 60), row(4, 70), row(2, 80), vec![0]];
+            let update = merge_range_records(&existing, width, &add, &remove, 10);
+            assert_eq!(
+                update.blob,
+                [row(2, 80), row(3, 30), row(1, 50), row(4, 70)].concat()
+            );
+            assert_eq!(update.dropped, 2);
+            assert!(!update.capped);
+            for adds in [&add[..], &[]] {
+                for deletes in [&remove[..], &[]] {
+                    let expected = linear_merge(&existing, width, adds, deletes, 10);
+                    let actual = merge_range_records(&existing, width, adds, deletes, 10);
+                    assert_eq!(actual.blob, expected.blob);
+                    assert_eq!(actual.dropped, expected.dropped);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn refresh_at_capacity_stops_at_first_overflow() {
+        for width in [RANGE_V4_RECORD, RANGE_V6_RECORD] {
+            let mut rows: Vec<_> = (0..MAX_RANGE_DECISIONS)
+                .map(|i| range_record(width, i, 20))
+                .collect();
+            let existing = rows.concat();
+            let add = [
+                range_record(width, 0, 30),
+                range_record(width, MAX_RANGE_DECISIONS, 40),
+                range_record(width, 1, 50),
+            ];
+            rows[0] = add[0].clone();
+            let update = merge_range_records(&existing, width, &add, &[], 10);
+            assert!(update.capped);
+            assert_eq!(update.blob, rows.concat());
+            let remove = [split_expiry(&rows[2]).unwrap().1.to_vec()];
+            let update = merge_range_records(&existing, width, &add, &remove, 10);
+            rows.remove(2);
+            rows[1] = add[2].clone();
+            rows.push(add[1].clone());
+            assert!(!update.capped);
+            assert_eq!(update.blob, rows.concat());
+        }
+    }
+
+    #[test]
+    #[ignore = "run with cargo test --release bench_range_merge -- --ignored --nocapture"]
+    fn bench_range_merge() {
+        for width in [RANGE_V4_RECORD, RANGE_V6_RECORD] {
+            for n in [16, 256, 1024, 4096] {
+                let rows: Vec<_> = (0..n).map(|i| range_record(width, i, 20)).collect();
+                let blob = rows.concat();
+                let refresh: Vec<_> = (0..n).rev().map(|i| range_record(width, i, 40)).collect();
+                let remove: Vec<_> = rows
+                    .iter()
+                    .map(|r| split_expiry(r).unwrap().1.to_vec())
+                    .collect();
+                for (name, old, add, del) in [
+                    ("insert", &[][..], &rows[..], &[][..]),
+                    ("refresh", &blob[..], &refresh[..], &[][..]),
+                    ("remove", &blob[..], &[][..], &remove[..]),
+                    ("mixed", &blob[..], &refresh[..], &remove[..n / 2]),
+                ] {
+                    let original = linear_merge(old, width, add, del, 10);
+                    let indexed = merge_range_records(old, width, add, del, 10);
+                    assert_eq!(original.blob, indexed.blob);
+                    assert_eq!(original.dropped, indexed.dropped);
+                    assert_eq!(original.capped, indexed.capped);
+                    let mut times = Vec::new();
+                    for merge in [linear_merge, merge_range_records] {
+                        let mut samples = [0; 7];
+                        let repeats = 4096 / n;
+                        for sample in &mut samples {
+                            let start = Instant::now();
+                            for _ in 0..repeats {
+                                black_box(merge(black_box(old), width, add, del, 10));
+                            }
+                            *sample = start.elapsed().as_nanos() / repeats as u128;
+                        }
+                        samples.sort_unstable();
+                        times.push(samples[3]);
+                    }
+                    println!("merge {width} {n} {name} {} {} ns", times[0], times[1]);
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_parse_go_duration_typical_lapi_values() {
