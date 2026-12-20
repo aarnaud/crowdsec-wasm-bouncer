@@ -1,6 +1,8 @@
 use proxy_wasm::traits::*;
 use proxy_wasm::types::*;
+
 use serde::Deserialize;
+use std::net::IpAddr;
 use std::time::Duration;
 use std::time::UNIX_EPOCH;
 
@@ -117,7 +119,60 @@ fn parse_lock_timestamp(data: &[u8]) -> Option<u64> {
     Some(u64::from_be_bytes(bytes))
 }
 
+const LAST_SUCCESS_KEY: &str = "crowdsec_lapi_last_success_ms";
+
+#[derive(Default)]
+struct Counts {
+    ip4: usize,
+    ip6: usize,
+    range4: usize,
+    range6: usize,
+}
+
+impl Counts {
+    fn count_ip(&mut self, value: &str) -> bool {
+        match value.parse::<IpAddr>() {
+            Ok(IpAddr::V4(_)) => self.ip4 += 1,
+            Ok(IpAddr::V6(_)) => self.ip6 += 1,
+            Err(_) => return false,
+        }
+        true
+    }
+}
+
+#[derive(Default)]
+struct SyncStats {
+    bytes: usize,
+    status: u32,
+    new: Counts,
+    deleted: Counts,
+    applied: usize,
+    expired: usize,
+    invalid: usize,
+    default_ttl: usize,
+    unsupported: usize,
+    capped: usize,
+    write_errors: usize,
+    cas_conflicts: usize,
+}
+
+impl SyncStats {
+    fn partial(&self) -> bool {
+        self.invalid + self.capped + self.write_errors + self.cas_conflicts > 0
+    }
+
+    fn record_write(&mut self, result: Result<(), Status>) -> bool {
+        match result {
+            Ok(()) => return true,
+            Err(Status::CasMismatch) => self.cas_conflicts += 1,
+            Err(_) => self.write_errors += 1,
+        }
+        false
+    }
+}
+
 pub struct CrowdSecPlugin {
+    pending_since: u64,
     config: Option<Config>,
     /// Whether the sync currently in flight from this VM is the startup pull
     pending_startup: bool,
@@ -128,7 +183,69 @@ impl CrowdSecPlugin {
         Self {
             config: None,
             pending_startup: false,
+            pending_since: 0,
         }
+    }
+
+    fn response_limit(&self) -> usize {
+        self.config
+            .as_ref()
+            .map(|c| (c.crowdsec.lapi.max_body_size_kb as usize).saturating_mul(1024))
+            .unwrap_or(MAX_LAPI_RESPONSE_BODY_SIZE)
+    }
+
+    fn report_sync(&self, mut stats: SyncStats, failure: Option<&str>) {
+        let now = self
+            .get_current_time()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let (previous, cas) = self.get_shared_data(LAST_SUCCESS_KEY);
+        let mut last = previous
+            .as_deref()
+            .and_then(parse_lock_timestamp)
+            .unwrap_or(0);
+        if failure.is_none() && !stats.partial() && now > last {
+            if stats.record_write(self.set_shared_data(
+                LAST_SUCCESS_KEY,
+                Some(&now.to_be_bytes()),
+                cas,
+            )) {
+                last = now;
+            } else {
+                last = self
+                    .get_shared_data(LAST_SUCCESS_KEY)
+                    .0
+                    .as_deref()
+                    .and_then(parse_lock_timestamp)
+                    .unwrap_or(last);
+            }
+        }
+        let (outcome, level) = if failure.is_some() {
+            ("failed", log::Level::Error)
+        } else if stats.partial() {
+            ("partial", log::Level::Warn)
+        } else {
+            ("success", log::Level::Info)
+        };
+        let mode = if self.pending_startup {
+            "full"
+        } else {
+            "incremental"
+        };
+        log::log!(level,
+            "LAPI sync mode={} outcome={} error={} status={} bytes={} limit_bytes={} duration_ms={} \
+             new_ip4={} new_ip6={} new_range4={} new_range6={} \
+             deleted_ip4={} deleted_ip6={} deleted_range4={} deleted_range6={} \
+             applied={} expired={} invalid={} default_ttl={} unsupported={} capped={} \
+             write_errors={} cas_conflicts={} last_success_ms={}",
+            mode, outcome, failure.unwrap_or("none"), stats.status, stats.bytes, self.response_limit(),
+            now.saturating_sub(self.pending_since),
+            stats.new.ip4, stats.new.ip6, stats.new.range4, stats.new.range6,
+            stats.deleted.ip4, stats.deleted.ip6, stats.deleted.range4, stats.deleted.range6,
+            stats.applied, stats.expired, stats.invalid, stats.default_ttl, stats.unsupported,
+            stats.capped, stats.write_errors, stats.cas_conflicts, last
+        );
     }
 
     fn sync_decisions(&mut self) {
@@ -182,6 +299,7 @@ impl CrowdSecPlugin {
         let (startup_flag, _) = self.get_shared_data(STARTUP_DONE_KEY);
         let startup = !matches!(startup_flag, Some(ref v) if !v.is_empty());
         self.pending_startup = startup;
+        self.pending_since = now;
 
         log::info!("Lock acquired, starting sync (startup={})", startup);
 
@@ -213,20 +331,14 @@ impl CrowdSecPlugin {
             Err(e) => {
                 log::error!("failed to dispatch LAPI call: {:?}", e);
                 // Release lock on error
-                let _ = self.set_shared_data(sync_lock_key, None, None);
+                let mut stats = SyncStats::default();
+                stats.record_write(self.set_shared_data(sync_lock_key, None, None));
+                self.report_sync(stats, Some("dispatch"));
             }
         }
     }
 
-    /// Apply additions and removals to a packed range blob in shared data. Records are
-    /// fixed-width, so add/remove is a byte-slice comparison with no parsing.
-    /// Apply additions and removals to a packed range blob in shared data.
-    ///
-    /// Records are fixed-width, so add/remove is a byte-slice comparison with no parsing.
-    /// Identity is the CIDR part only, not the whole record: the same range re-sent with
-    /// a refreshed lifetime must replace the existing entry rather than accumulate beside
-    /// it. Expired records are dropped while the blob is being rewritten anyway - this
-    /// runs under the sync lock, so it is the one place with a single writer.
+    // Identity excludes expiry so a refresh replaces the existing range
     fn update_range_blob(
         &self,
         key: &str,
@@ -234,6 +346,7 @@ impl CrowdSecPlugin {
         add: &[Vec<u8>],
         remove: &[Vec<u8>],
         now: u64,
+        stats: &mut SyncStats,
     ) {
         if add.is_empty() && remove.is_empty() {
             return;
@@ -255,7 +368,8 @@ impl CrowdSecPlugin {
         });
         let dropped = before - records.len();
 
-        for record in add {
+        let mut accepted = 0;
+        for (index, record) in add.iter().enumerate() {
             let cidr = match cidr_of(record) {
                 Some(c) => c,
                 None => continue,
@@ -263,9 +377,11 @@ impl CrowdSecPlugin {
             if let Some(pos) = records.iter().position(|e| cidr_of(e) == Some(cidr)) {
                 // Same range, refreshed lifetime
                 records[pos] = record.as_slice();
+                accepted += 1;
                 continue;
             }
             if records.len() >= MAX_RANGE_DECISIONS {
+                stats.capped += add.len() - index;
                 log::error!(
                     "Range decision cap ({}) reached for {}, dropping further ranges",
                     MAX_RANGE_DECISIONS,
@@ -274,13 +390,15 @@ impl CrowdSecPlugin {
                 break;
             }
             records.push(record.as_slice());
+            accepted += 1;
         }
 
         let count = records.len();
         let blob: Vec<u8> = records.concat();
-        if self.set_shared_data(key, Some(&blob), cas).is_err() {
+        if !stats.record_write(self.set_shared_data(key, Some(&blob), cas)) {
             log::error!("Failed to update range blob {} (CAS conflict)", key);
         } else {
+            stats.applied += accepted;
             log::info!(
                 "Range blob {} now holds {} entries ({} expired or removed)",
                 key,
@@ -299,9 +417,13 @@ impl Context for CrowdSecPlugin {
         body_size: usize,
         _num_trailers: usize,
     ) {
+        let mut stats = SyncStats {
+            bytes: body_size,
+            ..SyncStats::default()
+        };
         // Always release the sync lock when done
         let release_result = self.set_shared_data("crowdsec_sync_lock", None, None);
-        if release_result.is_ok() {
+        if stats.record_write(release_result) {
             log::info!("Released sync lock");
         } else {
             log::error!("Failed to release sync lock: {:?}", release_result);
@@ -313,19 +435,17 @@ impl Context for CrowdSecPlugin {
             .parse::<u32>()
             .unwrap_or(503);
 
+        stats.status = status;
         if status != 200 {
             log::error!(
                 "LAPI decision endpoint returned unexpected status: {}",
                 status
             );
+            self.report_sync(stats, Some("http"));
             return;
         }
 
-        let max_body = self
-            .config
-            .as_ref()
-            .map(|c| (c.crowdsec.lapi.max_body_size_kb as usize).saturating_mul(1024))
-            .unwrap_or(MAX_LAPI_RESPONSE_BODY_SIZE);
+        let max_body = self.response_limit();
         if body_size > max_body {
             // The startup flag is only set on success, so this is retried on the next
             // tick rather than leaving the bouncer permanently without decisions
@@ -336,6 +456,7 @@ impl Context for CrowdSecPlugin {
                 body_size,
                 max_body
             );
+            self.report_sync(stats, Some("oversize"));
             return;
         }
 
@@ -349,6 +470,7 @@ impl Context for CrowdSecPlugin {
             Some(b) => b,
             None => {
                 log::error!("failed to get LAPI decisions response body");
+                self.report_sync(stats, Some("body"));
                 return;
             }
         };
@@ -357,6 +479,7 @@ impl Context for CrowdSecPlugin {
             Ok(r) => r,
             Err(e) => {
                 log::error!("failed to parse LAPI decisions response: {:?}", e);
+                self.report_sync(stats, Some("json"));
                 return;
             }
         };
@@ -374,13 +497,13 @@ impl Context for CrowdSecPlugin {
         let mut v6_add = Vec::new();
         let mut v4_remove = Vec::new();
         let mut v6_remove = Vec::new();
-        let mut applied = 0;
 
         for d in &new {
             // Only "ban" is enforceable here. A captcha decision has no challenge flow on
             // this path and any other type is unknown, so storing them would turn them
             // into silent hard blocks.
             if !d.decision_type.eq_ignore_ascii_case("ban") {
+                stats.unsupported += 1;
                 log::info!(
                     "Ignoring unsupported decision type {} for {}",
                     d.decision_type,
@@ -391,11 +514,13 @@ impl Context for CrowdSecPlugin {
 
             let ttl_ms = match parse_go_duration_ms(&d.duration) {
                 Some(ms) if ms <= 0 => {
+                    stats.expired += 1;
                     log::debug!("Decision for {} has already elapsed, skipping", d.value);
                     continue;
                 }
                 Some(ms) => ms,
                 None => {
+                    stats.default_ttl += 1;
                     log::warn!(
                         "Decision for {} has an unparseable duration {:?}, applying default TTL",
                         d.value,
@@ -411,8 +536,12 @@ impl Context for CrowdSecPlugin {
                     let key = format!("{}{}", IP_DECISION_PREFIX, d.value);
                     let reason = format!("{}_{}", d.decision_type, d.scenario);
                     let value = with_expiry(expires_at, reason.as_bytes());
-                    let _ = self.set_shared_data(&key, Some(&value), None);
-                    applied += 1;
+                    if !stats.new.count_ip(&d.value) {
+                        stats.invalid += 1;
+                    }
+                    if stats.record_write(self.set_shared_data(&key, Some(&value), None)) {
+                        stats.applied += 1;
+                    }
                 }
                 "range" => match encode_range(&d.value) {
                     Some((is_v6, cidr)) => {
@@ -422,15 +551,20 @@ impl Context for CrowdSecPlugin {
                         } else {
                             v4_add.push(record);
                         }
-                        applied += 1;
                     }
-                    None => log::warn!("Skipping unparseable range decision: {}", d.value),
+                    None => {
+                        stats.invalid += 1;
+                        log::warn!("Skipping unparseable range decision: {}", d.value);
+                    }
                 },
-                other => log::info!(
-                    "Ignoring decision with unsupported scope {} for {}",
-                    other,
-                    d.value
-                ),
+                other => {
+                    stats.unsupported += 1;
+                    log::info!(
+                        "Ignoring decision with unsupported scope {} for {}",
+                        other,
+                        d.value
+                    );
+                }
             }
         }
 
@@ -439,32 +573,48 @@ impl Context for CrowdSecPlugin {
             match d.scope.to_lowercase().as_str() {
                 "ip" => {
                     let key = format!("{}{}", IP_DECISION_PREFIX, d.value);
-                    let _ = self.set_shared_data(&key, None, None);
+                    if !stats.deleted.count_ip(&d.value) {
+                        stats.invalid += 1;
+                    }
+                    stats.record_write(self.set_shared_data(&key, None, None));
                 }
                 "range" => match encode_range(&d.value) {
                     Some((true, cidr)) => v6_remove.push(cidr),
                     Some((false, cidr)) => v4_remove.push(cidr),
-                    None => {}
+                    None => stats.invalid += 1,
                 },
-                _ => {}
+                _ => stats.unsupported += 1,
             }
         }
 
-        self.update_range_blob(RANGES_V4_KEY, RANGE_V4_RECORD, &v4_add, &v4_remove, now);
-        self.update_range_blob(RANGES_V6_KEY, RANGE_V6_RECORD, &v6_add, &v6_remove, now);
+        stats.new.range4 = v4_add.len();
+        stats.new.range6 = v6_add.len();
+        stats.deleted.range4 = v4_remove.len();
+        stats.deleted.range6 = v6_remove.len();
+        self.update_range_blob(
+            RANGES_V4_KEY,
+            RANGE_V4_RECORD,
+            &v4_add,
+            &v4_remove,
+            now,
+            &mut stats,
+        );
+        self.update_range_blob(
+            RANGES_V6_KEY,
+            RANGE_V6_RECORD,
+            &v6_add,
+            &v6_remove,
+            now,
+            &mut stats,
+        );
 
-        if self.pending_startup {
-            let _ = self.set_shared_data(STARTUP_DONE_KEY, Some(&[1u8][..]), None);
-            self.pending_startup = false;
+        if self.pending_startup
+            && stats.record_write(self.set_shared_data(STARTUP_DONE_KEY, Some(&[1u8][..]), None))
+        {
             log::info!("Startup decision pull complete; other workers will sync incrementally");
         }
-
-        log::info!(
-            "Synced decisions: +{} new ({} applied), -{} deleted",
-            new.len(),
-            applied,
-            deleted.len()
-        );
+        self.report_sync(stats, None);
+        self.pending_startup = false;
     }
 }
 
@@ -605,6 +755,42 @@ impl RootContext for CrowdSecPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn count_only_valid_addresses_in_each_family() {
+        let mut counts = Counts::default();
+        assert!(counts.count_ip("192.0.2.1"));
+        assert!(counts.count_ip("2001:db8::1"));
+        assert!(!counts.count_ip("192.0.2.0/24"));
+        assert!(!counts.count_ip("unknown"));
+        assert_eq!((counts.ip4, counts.ip6), (1, 1));
+    }
+
+    #[test]
+    fn partial_sync_excludes_expected_skips_but_includes_write_failures() {
+        let mut stats = SyncStats {
+            unsupported: 1,
+            expired: 1,
+            default_ttl: 1,
+            ..SyncStats::default()
+        };
+        assert!(stats.record_write(Ok(())));
+        assert!(!stats.partial());
+        assert!(!stats.record_write(Err(Status::CasMismatch)));
+        assert!(stats.partial());
+        assert!(!stats.record_write(Err(Status::InternalFailure)));
+        assert_eq!((stats.cas_conflicts, stats.write_errors), (1, 1));
+        assert!(SyncStats {
+            invalid: 1,
+            ..SyncStats::default()
+        }
+        .partial());
+        assert!(SyncStats {
+            capped: 1,
+            ..SyncStats::default()
+        }
+        .partial());
+    }
 
     #[test]
     fn test_parse_go_duration_typical_lapi_values() {
