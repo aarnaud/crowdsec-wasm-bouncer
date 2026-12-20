@@ -26,8 +26,8 @@ pub struct LAPIConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
     // Cap on the decisions-stream body read per sync. Bounds VM memory against a huge
-    // blocklist: the raw body and the parsed decisions are both live at once, so peak
-    // usage is roughly twice this. Raising it needs headroom in the WASM VM.
+    // blocklist. The raw body and staged changes coexist during parsing, so
+    // raising this needs headroom in the WASM VM
     #[serde(default = "default_max_lapi_body_size_kb")]
     pub max_body_size_kb: u32,
 }
