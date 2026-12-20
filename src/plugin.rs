@@ -1,12 +1,15 @@
 use proxy_wasm::traits::*;
 use proxy_wasm::types::*;
+
 use serde::Deserialize;
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Duration;
 use std::time::UNIX_EPOCH;
 
 use crate::config::Config;
-use crate::http::CrowdSecHttpContext;
 use crate::http::{encode_range, split_expiry, with_expiry};
+use crate::http::{CrowdSecHttpContext, RangeCache};
 use crate::http::{IP_DECISION_PREFIX, RANGES_V4_KEY, RANGES_V6_KEY};
 use crate::http::{RANGE_V4_RECORD, RANGE_V6_RECORD};
 
@@ -37,8 +40,7 @@ struct Decision {
 /// body_size, while staying well above realistic blocklist sizes.
 const MAX_LAPI_RESPONSE_BODY_SIZE: usize = 32 * 1024 * 1024;
 
-/// Cap on stored Range decisions per address family. Each one is scanned on every
-/// request, so this bounds both shared-data memory and the per-request match cost.
+/// Bound shared-data copies and the worker index size per address family
 const MAX_RANGE_DECISIONS: usize = 4096;
 
 /// Shared-data flag marking the full `startup=true` pull as done.
@@ -121,6 +123,7 @@ pub struct CrowdSecPlugin {
     config: Option<Config>,
     /// Whether the sync currently in flight from this VM is the startup pull
     pending_startup: bool,
+    ranges: Rc<RefCell<RangeCache>>,
 }
 
 impl CrowdSecPlugin {
@@ -128,6 +131,7 @@ impl CrowdSecPlugin {
         Self {
             config: None,
             pending_startup: false,
+            ranges: Rc::default(),
         }
     }
 
@@ -594,6 +598,7 @@ impl RootContext for CrowdSecPlugin {
     fn create_http_context(&self, _context_id: u32) -> Option<Box<dyn HttpContext>> {
         Some(Box::new(CrowdSecHttpContext::new(
             self.config.as_ref()?.clone(),
+            Rc::clone(&self.ranges),
         )))
     }
 
