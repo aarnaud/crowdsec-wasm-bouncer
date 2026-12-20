@@ -1,27 +1,39 @@
 use proxy_wasm::traits::*;
 use proxy_wasm::types::*;
+
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::time::Duration;
 use std::time::UNIX_EPOCH;
 
 use crate::config::Config;
 
-/// Shared-data keys holding the packed CIDR blobs synced from LAPI `Range` decisions.
-/// Records are fixed-width and big-endian: an expiry, then a (base, mask) pair. Fixed
-/// widths keep the per-request match a tight masking loop with no string parsing on the
-/// hot path.
-///
-/// The `_v2` suffix is deliberate. Shared data outlives any single WASM VM and every
-/// worker thread runs its own instance, so during a rolling update a new-format reader
-/// can meet an old-format blob. Reading 8-byte records as 16-byte ones would silently
-/// block the wrong addresses; a new key means stale blobs are ignored and rebuilt.
-pub(crate) const RANGES_V4_KEY: &str = "crowdsec_ranges_v4_2";
-pub(crate) const RANGES_V6_KEY: &str = "crowdsec_ranges_v6_2";
+/// Range blobs contain fixed-width, big-endian expiry, base and mask records.
+/// Version the keys with the exact-IP format so a rolling upgrade cannot
+/// inherit /32 or /128 records that the new deletion path would never remove
+pub(crate) const RANGES_V4_KEY: &str = "crowdsec_ranges_v4_3";
+pub(crate) const RANGES_V6_KEY: &str = "crowdsec_ranges_v6_3";
 
-/// Key prefix for exact-IP decisions. Versioned for the same reason as the range keys:
-/// the stored value gained an expiry prefix.
-pub(crate) const IP_DECISION_PREFIX: &str = "ip2:";
+// A single canonical key holds all bans for this host, including /32 and /128
+pub(crate) fn ip_key(ip: IpAddr) -> String {
+    format!("ip3:{ip}")
+}
+
+// Each record has a big-endian expiry, decision ID and length-prefixed scenario
+pub(crate) fn ip_bans(mut data: &[u8]) -> impl Iterator<Item = (u64, i64, &[u8])> {
+    std::iter::from_fn(move || {
+        data.split_first_chunk::<20>().and_then(|(header, rest)| {
+            let expiry = u64::from_be_bytes(header[..8].try_into().unwrap());
+            let id = i64::from_be_bytes(header[8..16].try_into().unwrap());
+            let len = u32::from_be_bytes(header[16..].try_into().unwrap());
+            rest.split_at_checked(len as usize).map(|(scenario, next)| {
+                data = next;
+                (expiry, id, scenario)
+            })
+        })
+    })
+}
 
 /// Every stored decision starts with its expiry as big-endian epoch millis
 pub(crate) const EXPIRY_LEN: usize = 8;
@@ -150,7 +162,7 @@ fn parse_ipv6(s: &str) -> Option<u128> {
 }
 
 fn is_valid_ip(s: &str) -> bool {
-    parse_ipv4(s).is_some() || parse_ipv6(s).is_some()
+    s.parse::<IpAddr>().is_ok()
 }
 
 /// Return true if `ip` falls within `cidr`. Supports IPv4 and IPv6 CIDR notation, and a
@@ -892,27 +904,19 @@ impl CrowdSecHttpContext {
         // A failed clock read yields 0, which makes every decision look unexpired. That
         // over-blocks rather than under-blocks, which is the safe direction for a ban.
         let now = self.now_millis();
-        let key = format!("{}{}", IP_DECISION_PREFIX, self.ip);
-        let (decision_data, _) = self.get_shared_data(&key);
-        if let Some(decision) = decision_data {
-            if let Some((expires_at, reason)) = split_expiry(&decision) {
-                if expires_at > now {
+        if let Ok(ip) = self.ip.parse::<IpAddr>() {
+            if let (Some(data), _) = self.get_shared_data(&ip_key(ip)) {
+                if let Some((_, _, scenario)) = ip_bans(&data).find(|(until, _, _)| *until > now) {
                     log::warn!(
-                        "Blocking IP {}: {}",
+                        "Blocking IP {}: ban_{}",
                         self.ip,
-                        String::from_utf8_lossy(reason)
+                        String::from_utf8_lossy(scenario)
                     );
                     return true;
                 }
-                // Removal is left to the sync path, which is the single writer under the
-                // sync lock. Cleaning up here would mean every worker thread issuing CAS
-                // writes to shared data on the request hot path.
-                log::debug!("Decision for IP {} has expired, ignoring", self.ip);
             }
         }
-        // Range-scope decisions are stored as packed CIDR blobs rather than per-IP keys.
-        // Without this check every CIDR ban LAPI sends would be synced and then silently
-        // ignored — and community blocklists are largely CIDR.
+        // A covering subnet may still be active after all exact bans expire
         if let Some(cidr) = self.matched_banned_range() {
             log::warn!("Blocking IP {}: inside banned range {}", self.ip, cidr);
             return true;
