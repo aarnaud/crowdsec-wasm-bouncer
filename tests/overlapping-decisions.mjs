@@ -1,0 +1,159 @@
+// Run after make build with node --test tests/overlapping-decisions.mjs
+// Drive real filter callbacks with a controlled LAPI stream and clock so that
+// neither server-side deduplication nor scheduling affects the overlap tests
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+
+const module = new WebAssembly.Module(readFileSync(new URL(
+    "../target/wasm32-wasip1/release/crowdsec_wasm_bouncer.wasm", import.meta.url
+)));
+
+function filter() {
+    const shared = new Map();
+    const config = JSON.stringify({ crowdsec: {
+        lapi: { enabled: true, cluster: "lapi", key: "test" },
+        appsec: { enabled: false, cluster: "appsec", key: "test" },
+    } });
+    let wasm, body, source, status;
+    let now = 1_700_000_000_000;
+    let token = 0;
+    let context = 1;
+    const memory = () => Buffer.from(wasm.memory.buffer);
+    const read = (p, n) => memory().toString("utf8", p, p + n);
+
+    function send(value, ptr, len) {
+        if (value === undefined) return 1; // NotFound
+        const bytes = Buffer.from(value);
+        const address = wasm.proxy_on_memory_allocate(bytes.length);
+        bytes.copy(memory(), address);
+        memory().writeUInt32LE(address, ptr);
+        memory().writeUInt32LE(bytes.length, len);
+        return 0;
+    }
+
+    const host = {
+        proxy_get_buffer_bytes(type, start, size, ptr, len) {
+            assert.ok(type === 7 || type === 4);
+            return send(type === 7 ? config : body.subarray(start, start + size), ptr, len);
+        },
+        proxy_get_property(key, size, ptr, len) {
+            assert.equal(read(key, size), "source\0address");
+            return send(source, ptr, len);
+        },
+        proxy_get_header_map_value(type, key, size, ptr, len) {
+            const headers = { ":path": "/", ":method": "GET", ":authority": "test" };
+            return send(type === 6 ? "200" : headers[read(key, size)], ptr, len);
+        },
+        proxy_get_current_time_nanoseconds(ptr) {
+            memory().writeBigUInt64LE(BigInt(now) * 1_000_000n, ptr);
+            return 0;
+        },
+        proxy_http_call(...args) {
+            memory().writeUInt32LE(++token, args.at(-1));
+            return 0;
+        },
+        proxy_get_shared_data(key, size, ptr, len, cas) {
+            const row = shared.get(read(key, size));
+            if (!row) return 1;
+            memory().writeUInt32LE(row.version, cas);
+            return send(row.data, ptr, len);
+        },
+        proxy_set_shared_data(key, size, ptr, len, cas) {
+            const name = read(key, size);
+            const version = shared.get(name)?.version ?? 0;
+            if (cas && cas !== version) return 8; // CasMismatch
+            if (ptr) {
+                const data = Buffer.from(memory().subarray(ptr, ptr + len));
+                shared.set(name, { data, version: version + 1 });
+            } else {
+                shared.delete(name);
+            }
+            return 0;
+        },
+        proxy_send_local_response(code) { status = code; return 0; },
+        proxy_log: () => 0,
+        proxy_set_tick_period_milliseconds: () => 0,
+        proxy_set_effective_context: () => 0,
+        random_get(ptr, len) { memory().fill(42, ptr, ptr + len); return 0; },
+    };
+    const imports = {};
+    for (const { module: namespace, name } of WebAssembly.Module.imports(module)) {
+        const group = imports[namespace] ??= {};
+        group[name] = host[name] ?? (() => assert.fail("Unexpected host call " + name));
+    }
+    wasm = new WebAssembly.Instance(module, imports).exports;
+    wasm._initialize();
+    wasm.proxy_on_context_create(1, 0);
+    assert.equal(wasm.proxy_on_configure(1, Buffer.byteLength(config)), 1);
+
+    return {
+        advance(ms) { now += ms; },
+        sync(add, deleted = []) {
+            body = Buffer.from(JSON.stringify({ new: add, deleted }));
+            const previous = token;
+            wasm.proxy_on_tick(1);
+            assert.equal(token, previous + 1);
+            wasm.proxy_on_http_call_response(1, token, 1, body.length, 0);
+        },
+        check(ip, expected) {
+            source = ip.includes(":") ? "[" + ip + "]:80" : ip;
+            status = 200;
+            wasm.proxy_on_context_create(++context, 1);
+            const action = wasm.proxy_on_request_headers(context, 3, 1);
+            wasm.proxy_on_delete(context);
+            assert.equal(status, expected, ip);
+            assert.equal(action, expected === 403 ? 1 : 0);
+        },
+    };
+}
+
+function ban(value, duration = "1h") {
+    const scope = value.includes("/") ? "Range" : "Ip";
+    return { type: "ban", scope, value, duration, scenario: "overlap" };
+}
+
+for (const [family, parent, child, ip, sibling, outside] of [
+    ["IPv4", "10.0.0.0/8", "10.1.0.0/16", "10.1.2.3", "10.1.2.4", "10.2.0.1"],
+    ["IPv6", "2001:db8::/32", "2001:db8:1::/48", "2001:db8:1::1", "2001:db8:1::2", "2001:db8:2::1"],
+]) {
+    test(family + " covering bans expire before more specific bans", () => {
+        const vm = filter();
+        vm.sync([ban(parent, "1s"), ban(child, "2s"), ban(ip, "3s")]);
+        vm.check(outside, 403);
+        vm.advance(1000);
+        vm.check(outside, 200);
+        vm.check(sibling, 403);
+        vm.advance(1000);
+        vm.check(sibling, 200);
+        vm.check(ip, 403);
+        vm.advance(1000);
+        vm.check(ip, 200);
+    });
+
+    test(family + " expired exact and narrow bans fall back to the covering ban", () => {
+        const vm = filter();
+        vm.sync([ban(ip, "1s"), ban(child, "2s"), ban(parent, "3s")]);
+        vm.advance(2000);
+        vm.check(ip, 403);
+        vm.advance(1000);
+        vm.check(ip, 200);
+    });
+
+    test(family + " deletion, refresh and re-add preserve independent bans", () => {
+        const vm = filter();
+        vm.sync([ban(parent), ban(child, "1s"), ban(ip)]);
+        vm.sync([ban(child, "2s")], [ban(parent)]);
+        vm.advance(1000);
+        vm.check(outside, 200);
+        vm.check(sibling, 403);
+        vm.sync([], [ban(child)]);
+        vm.check(sibling, 200);
+        vm.check(ip, 403);
+        vm.sync([ban(parent), ban(child)], [ban(ip)]);
+        vm.sync([], [ban(child)]);
+        vm.check(ip, 403);
+        vm.sync([], [ban(parent)]);
+        vm.check(ip, 200);
+    });
+}
