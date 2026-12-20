@@ -13,9 +13,9 @@ use crate::http::{RANGE_V4_RECORD, RANGE_V6_RECORD};
 #[derive(Deserialize)]
 struct DecisionsResponse {
     #[serde(default)]
-    new: Option<Vec<Decision>>,
+    new: Option<Vec<Addition>>,
     #[serde(default)]
-    deleted: Option<Vec<Decision>>,
+    deleted: Option<Vec<Removal>>,
 }
 
 #[derive(Deserialize)]
@@ -30,6 +30,101 @@ struct Decision {
     // address permanently.
     #[serde(default)]
     duration: String,
+}
+
+// Serde converts each element before reading the next one. Stage only the
+// fields used by the writer and never mutate shared data during deserialization
+#[derive(Deserialize)]
+#[serde(from = "Decision")]
+enum Addition {
+    IP {
+        key: String,
+        reason: String,
+        ttl_ms: u64,
+    },
+    Range {
+        is_v6: bool,
+        cidr: Vec<u8>,
+        ttl_ms: u64,
+    },
+    Skip,
+}
+
+impl From<Decision> for Addition {
+    fn from(d: Decision) -> Self {
+        // Only bans are enforceable here. A captcha has no challenge flow
+        if !d.decision_type.eq_ignore_ascii_case("ban") {
+            log::info!(
+                "Ignoring unsupported decision type {} for {}",
+                d.decision_type,
+                d.value
+            );
+            return Self::Skip;
+        }
+        let ttl_ms = match parse_go_duration_ms(&d.duration) {
+            Some(ms) if ms <= 0 => {
+                log::debug!("Decision for {} has already elapsed, skipping", d.value);
+                return Self::Skip;
+            }
+            Some(ms) => ms as u64,
+            None => {
+                log::warn!(
+                    "Decision for {} has an unparseable duration {:?}, using default TTL",
+                    d.value,
+                    d.duration
+                );
+                DEFAULT_DECISION_TTL_MS as u64
+            }
+        };
+        match d.scope.to_lowercase().as_str() {
+            "ip" => Self::IP {
+                key: format!("{}{}", IP_DECISION_PREFIX, d.value),
+                reason: format!("{}_{}", d.decision_type, d.scenario),
+                ttl_ms,
+            },
+            "range" => match encode_range(&d.value) {
+                Some((is_v6, cidr)) => Self::Range {
+                    is_v6,
+                    cidr,
+                    ttl_ms,
+                },
+                None => {
+                    log::warn!("Skipping unparseable range decision: {}", d.value);
+                    Self::Skip
+                }
+            },
+            other => {
+                log::info!(
+                    "Ignoring decision with unsupported scope {} for {}",
+                    other,
+                    d.value
+                );
+                Self::Skip
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(from = "Decision")]
+enum Removal {
+    IP(String),
+    Range(bool, Vec<u8>),
+    Skip,
+}
+
+impl From<Decision> for Removal {
+    fn from(d: Decision) -> Self {
+        // Removals apply regardless of the original type or duration
+        match d.scope.to_lowercase().as_str() {
+            "ip" => Self::IP(format!("{}{}", IP_DECISION_PREFIX, d.value)),
+            "range" => match encode_range(&d.value) {
+                Some((is_v6, cidr)) => Self::Range(is_v6, cidr),
+                None => Self::Skip,
+            },
+            _ => Self::Skip,
+        }
+    }
 }
 
 /// Hard cap on the LAPI decisions-stream response body read per sync tick.
@@ -361,8 +456,11 @@ impl Context for CrowdSecPlugin {
             }
         };
 
+        drop(body);
         let new = resp.new.unwrap_or_default();
         let deleted = resp.deleted.unwrap_or_default();
+        let new_count = new.len();
+        let deleted_count = deleted.len();
 
         let now = self
             .get_current_time()
@@ -376,77 +474,40 @@ impl Context for CrowdSecPlugin {
         let mut v6_remove = Vec::new();
         let mut applied = 0;
 
-        for d in &new {
-            // Only "ban" is enforceable here. A captcha decision has no challenge flow on
-            // this path and any other type is unknown, so storing them would turn them
-            // into silent hard blocks.
-            if !d.decision_type.eq_ignore_ascii_case("ban") {
-                log::info!(
-                    "Ignoring unsupported decision type {} for {}",
-                    d.decision_type,
-                    d.value
-                );
-                continue;
-            }
-
-            let ttl_ms = match parse_go_duration_ms(&d.duration) {
-                Some(ms) if ms <= 0 => {
-                    log::debug!("Decision for {} has already elapsed, skipping", d.value);
-                    continue;
-                }
-                Some(ms) => ms,
-                None => {
-                    log::warn!(
-                        "Decision for {} has an unparseable duration {:?}, applying default TTL",
-                        d.value,
-                        d.duration
-                    );
-                    DEFAULT_DECISION_TTL_MS
-                }
-            };
-            let expires_at = now.saturating_add(ttl_ms as u64);
-
-            match d.scope.to_lowercase().as_str() {
-                "ip" => {
-                    let key = format!("{}{}", IP_DECISION_PREFIX, d.value);
-                    let reason = format!("{}_{}", d.decision_type, d.scenario);
-                    let value = with_expiry(expires_at, reason.as_bytes());
+        for decision in new {
+            match decision {
+                Addition::IP {
+                    key,
+                    reason,
+                    ttl_ms,
+                } => {
+                    let value = with_expiry(now.saturating_add(ttl_ms), reason.as_bytes());
                     let _ = self.set_shared_data(&key, Some(&value), None);
-                    applied += 1;
                 }
-                "range" => match encode_range(&d.value) {
-                    Some((is_v6, cidr)) => {
-                        let record = with_expiry(expires_at, &cidr);
-                        if is_v6 {
-                            v6_add.push(record);
-                        } else {
-                            v4_add.push(record);
-                        }
-                        applied += 1;
+                Addition::Range {
+                    is_v6,
+                    cidr,
+                    ttl_ms,
+                } => {
+                    let record = with_expiry(now.saturating_add(ttl_ms), &cidr);
+                    if is_v6 {
+                        v6_add.push(record);
+                    } else {
+                        v4_add.push(record);
                     }
-                    None => log::warn!("Skipping unparseable range decision: {}", d.value),
-                },
-                other => log::info!(
-                    "Ignoring decision with unsupported scope {} for {}",
-                    other,
-                    d.value
-                ),
+                }
+                Addition::Skip => continue,
             }
+            applied += 1;
         }
-
-        // Removals apply regardless of type: whatever the decision was, it is over.
-        for d in &deleted {
-            match d.scope.to_lowercase().as_str() {
-                "ip" => {
-                    let key = format!("{}{}", IP_DECISION_PREFIX, d.value);
+        for decision in deleted {
+            match decision {
+                Removal::IP(key) => {
                     let _ = self.set_shared_data(&key, None, None);
                 }
-                "range" => match encode_range(&d.value) {
-                    Some((true, cidr)) => v6_remove.push(cidr),
-                    Some((false, cidr)) => v4_remove.push(cidr),
-                    None => {}
-                },
-                _ => {}
+                Removal::Range(true, cidr) => v6_remove.push(cidr),
+                Removal::Range(false, cidr) => v4_remove.push(cidr),
+                Removal::Skip => {}
             }
         }
 
@@ -461,9 +522,9 @@ impl Context for CrowdSecPlugin {
 
         log::info!(
             "Synced decisions: +{} new ({} applied), -{} deleted",
-            new.len(),
+            new_count,
             applied,
-            deleted.len()
+            deleted_count
         );
     }
 }
@@ -605,6 +666,51 @@ impl RootContext for CrowdSecPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage_mixed_decisions_without_losing_order_or_ttl() {
+        let response = serde_json::from_slice::<DecisionsResponse>(
+            br#"{
+            "deleted":[
+                {"type":"captcha","scope":"ip","value":"1.2.3.4","scenario":""},
+                {"type":"ban","scope":"Range","value":"10.0.0.1/8","scenario":""}
+            ],
+            "new":[
+                {"type":"Ban","scope":"Ip","value":"1.2.3.4","scenario":"a\u002fb","duration":"2s"},
+                {"type":"ban","scope":"range","value":"2001:db8::1/32","scenario":""},
+                {"type":"ban","scope":"Ip","value":"1.2.3.4","scenario":"","duration":"0"},
+                {"type":"captcha","scope":"Ip","value":"1.2.3.4","scenario":""}
+            ]
+        }"#,
+        )
+        .unwrap();
+        let new = response.new.unwrap();
+        assert!(matches!(&new[0], Addition::IP { key, reason, ttl_ms:2000 }
+            if key == "ip2:1.2.3.4" && reason == "Ban_a/b"));
+        assert!(
+            matches!(&new[1], Addition::Range {is_v6:true, cidr, ttl_ms:3_600_000}
+            if *cidr == encode_range("2001:db8::/32").unwrap().1)
+        );
+        assert!(matches!(new[2..], [Addition::Skip, Addition::Skip]));
+        let deleted = response.deleted.unwrap();
+        assert!(matches!(&deleted[0], Removal::IP(key) if key == "ip2:1.2.3.4"));
+        assert!(matches!(&deleted[1], Removal::Range(false, cidr)
+            if *cidr == encode_range("10.0.0.0/8").unwrap().1));
+    }
+
+    #[test]
+    fn stage_requires_a_complete_response() {
+        let empty = serde_json::from_slice::<DecisionsResponse>(br#"{"new":null}"#).unwrap();
+        assert!(empty.new.is_none() && empty.deleted.is_none());
+        for body in [
+            br#"{"new":[{"type":"ban","scope":"Ip","value":"1.2.3.4","scenario":"x"}],"deleted":["#
+                .as_slice(),
+            br#"{"deleted":[{"type":"ban","scope":"Ip","value":"1.2.3.4"}]}"#,
+            br#"{"new":[]} trailing"#,
+        ] {
+            assert!(serde_json::from_slice::<DecisionsResponse>(body).is_err());
+        }
+    }
 
     #[test]
     fn test_parse_go_duration_typical_lapi_values() {
