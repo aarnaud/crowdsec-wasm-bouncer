@@ -117,6 +117,28 @@ out `Range` decisions. From any other origin such a subnet is skipped with a war
 scope `Range` for intentional subnet bans. `Ip` decisions written as `/32` or `/128` match
 that single host.
 
+### LAPI sync diagnostics
+
+Each dispatch failure or completed response emits one `LAPI sync` summary.
+It includes `mode` (full or incremental), `outcome` (success, partial or failed),
+`error`, HTTP `status`, response `bytes`, `limit_bytes` and `duration_ms` from
+dispatch through processing. A dispatch failure has status and size zero.
+
+The `new_` and `deleted_` fields count valid inputs by family and scope
+(`ip4`, `ip6`, `range4`, `range6`) after filtering. `applied` counts added
+or refreshed decisions written successfully, including duplicate updates.
+`capped` counts the unprocessed tail after the first range over the family cap.
+Malformed addresses or ranges, cap overflow, write errors and CAS conflicts
+mark a sync partial. Elapsed bans, unsupported entries (including subnets
+skipped under scope `Ip`) and fallback TTLs have separate counters and do not by
+themselves mark a sync partial.
+
+`last_success_ms` is the most recent complete sync time shared by all workers
+in Unix milliseconds, or zero before the first success. A partial response
+can still update some bans, and a later complete sync does not mean that bans
+skipped earlier were recovered. These diagnostics leave startup and enforcement
+behavior unchanged.
+
 ## Project Structure
 
 - `lib.rs` - Main entry point and exports
