@@ -111,6 +111,12 @@ other decision types (including `captcha`) are synced-but-ignored rather than tr
 hard blocks, and are logged when seen. Range decisions are capped at 4096 per address
 family.
 
+Some blocklists send subnets with scope `Ip`. These are enforced only when the decision
+origin is `lists`, and have their own cap of 4096 per address family so they cannot crowd
+out `Range` decisions. From any other origin such a subnet is skipped with a warning: use
+scope `Range` for intentional subnet bans. `Ip` decisions written as `/32` or `/128` match
+that single host.
+
 ## Project Structure
 
 - `lib.rs` - Main entry point and exports

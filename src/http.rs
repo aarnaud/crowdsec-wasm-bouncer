@@ -4,6 +4,7 @@ use proxy_wasm::types::*;
 use serde::Deserialize;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::net::IpAddr;
 use std::rc::Rc;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -20,6 +21,12 @@ use crate::config::Config;
 /// block the wrong addresses; a new key means stale blobs are ignored and rebuilt.
 pub(crate) const RANGES_V4_KEY: &str = "crowdsec_ranges_v4_2";
 pub(crate) const RANGES_V6_KEY: &str = "crowdsec_ranges_v6_2";
+
+/// Subnets that blocklists ship under the `Ip` scope. They stay apart from `Range`
+/// decisions because LAPI deletes per (scope, value): in a shared table, removing one
+/// would lift the other, and a large list could use up the slots of explicit bans.
+pub(crate) const LIST_RANGES_V4_KEY: &str = "crowdsec_list_ranges_v4";
+pub(crate) const LIST_RANGES_V6_KEY: &str = "crowdsec_list_ranges_v6";
 
 /// Key prefix for exact-IP decisions. Versioned for the same reason as the range keys:
 /// the stored value gained an expiry prefix.
@@ -153,6 +160,39 @@ fn parse_ipv6(s: &str) -> Option<u128> {
 
 fn is_valid_ip(s: &str) -> bool {
     parse_ipv4(s).is_some() || parse_ipv6(s).is_some()
+}
+
+fn canonical_ip(s: &str) -> Option<IpAddr> {
+    parse_ipv4(s)
+        .map(|ip| IpAddr::V4(ip.into()))
+        .or_else(|| parse_ipv6(s).map(|ip| IpAddr::V6(ip.into())))
+}
+
+/// Shared-data key for a single-host `Ip` decision, None for a subnet or an invalid value.
+///
+/// "192.0.2.9" and "192.0.2.9/32" are distinct decisions to LAPI, deleted independently,
+/// so each form keeps its own key and the request path checks both.
+pub(crate) fn host_key(value: &str) -> Option<String> {
+    let (address, bits) = match value.split_once('/') {
+        Some((address, bits)) => (address, Some(bits.parse::<u32>().ok()?)),
+        None => (value, None),
+    };
+    let ip = canonical_ip(address)?;
+    match bits {
+        None => Some(format!("{}{}", IP_DECISION_PREFIX, ip)),
+        Some(bits) if bits == host_bits(ip) => {
+            Some(format!("{}{}/{}", IP_DECISION_PREFIX, ip, bits))
+        }
+        Some(_) => None,
+    }
+}
+
+fn host_bits(ip: IpAddr) -> u32 {
+    if ip.is_ipv4() {
+        32
+    } else {
+        128
+    }
 }
 
 /// Return true if `ip` falls within `cidr`. Supports IPv4 and IPv6 CIDR notation, and a
@@ -680,6 +720,8 @@ fn build_challenge_headers(envelope: &ChallengeEnvelope) -> Vec<(String, String)
 pub(crate) struct RangeCache {
     v4: PrefixIndex<4>,
     v6: PrefixIndex<16>,
+    list_v4: PrefixIndex<4>,
+    list_v6: PrefixIndex<16>,
 }
 
 #[derive(Default)]
@@ -977,10 +1019,16 @@ impl CrowdSecHttpContext {
         // A failed clock read yields 0, which makes every decision look unexpired. That
         // over-blocks rather than under-blocks, which is the safe direction for a ban.
         let now = self.now_millis();
-        let key = format!("{}{}", IP_DECISION_PREFIX, self.ip);
-        let (decision_data, _) = self.get_shared_data(&key);
-        if let Some(decision) = decision_data {
-            if let Some((expires_at, reason)) = split_expiry(&decision) {
+        if let Some(ip) = canonical_ip(&self.ip) {
+            let bare = format!("{}{}", IP_DECISION_PREFIX, ip);
+            let prefixed = format!("{}/{}", bare, host_bits(ip));
+            for key in [bare, prefixed] {
+                let (Some(decision), _) = self.get_shared_data(&key) else {
+                    continue;
+                };
+                let Some((expires_at, reason)) = split_expiry(&decision) else {
+                    continue;
+                };
                 if expires_at > now {
                     log::warn!(
                         "Blocking IP {}: {}",
@@ -1007,25 +1055,32 @@ impl CrowdSecHttpContext {
 
     fn matched_banned_range(&self) -> Option<String> {
         let now = self.now_millis();
+        let cache = &mut *self.ranges.borrow_mut();
         if let Some(ip) = parse_ipv4(&self.ip) {
-            let (blob, cas) = self.get_shared_data(RANGES_V4_KEY);
-            let blob = blob.unwrap_or_default();
-            let records =
-                self.ranges
-                    .borrow_mut()
-                    .v4
-                    .matching_records(ip.to_be_bytes(), &blob, cas, now);
-            return match_v4_range(ip, records, now);
+            return [
+                (RANGES_V4_KEY, &mut cache.v4),
+                (LIST_RANGES_V4_KEY, &mut cache.list_v4),
+            ]
+            .into_iter()
+            .find_map(|(key, index)| {
+                let (blob, cas) = self.get_shared_data(key);
+                let blob = blob.unwrap_or_default();
+                let records = index.matching_records(ip.to_be_bytes(), &blob, cas, now);
+                match_v4_range(ip, records, now)
+            });
         }
         if let Some(ip) = parse_ipv6(&self.ip) {
-            let (blob, cas) = self.get_shared_data(RANGES_V6_KEY);
-            let blob = blob.unwrap_or_default();
-            let records =
-                self.ranges
-                    .borrow_mut()
-                    .v6
-                    .matching_records(ip.to_be_bytes(), &blob, cas, now);
-            return match_v6_range(ip, records, now);
+            return [
+                (RANGES_V6_KEY, &mut cache.v6),
+                (LIST_RANGES_V6_KEY, &mut cache.list_v6),
+            ]
+            .into_iter()
+            .find_map(|(key, index)| {
+                let (blob, cas) = self.get_shared_data(key);
+                let blob = blob.unwrap_or_default();
+                let records = index.matching_records(ip.to_be_bytes(), &blob, cas, now);
+                match_v6_range(ip, records, now)
+            });
         }
         None
     }
@@ -2343,5 +2398,23 @@ mod tests {
                 "script-src 'self' 'unsafe-inline' 'unsafe-eval'".to_string()
             )]
         );
+    }
+
+    #[test]
+    fn host_keys_are_canonical_and_keep_each_form_apart() {
+        for (value, key) in [
+            ("192.0.2.9", Some("ip2:192.0.2.9")),
+            ("192.0.2.9/32", Some("ip2:192.0.2.9/32")),
+            ("2001:0DB8:0::1", Some("ip2:2001:db8::1")),
+            ("2001:DB8::1/128", Some("ip2:2001:db8::1/128")),
+            ("192.0.2.9/24", None),
+            ("2001:db8::1/32", None),
+            ("192.0.2.9/33", None),
+            ("192.0.2.9/", None),
+            ("bad", None),
+            ("", None),
+        ] {
+            assert_eq!(host_key(value).as_deref(), key, "{value}");
+        }
     }
 }
