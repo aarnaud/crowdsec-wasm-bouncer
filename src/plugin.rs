@@ -9,9 +9,9 @@ use std::time::Duration;
 use std::time::UNIX_EPOCH;
 
 use crate::config::{Config, LAPIConfig};
-use crate::http::{encode_range, split_expiry, with_expiry};
+use crate::http::{encode_range, host_key, split_expiry, with_expiry};
 use crate::http::{CrowdSecHttpContext, RangeCache};
-use crate::http::{IP_DECISION_PREFIX, RANGES_V4_KEY, RANGES_V6_KEY};
+use crate::http::{LIST_RANGES_V4_KEY, LIST_RANGES_V6_KEY, RANGES_V4_KEY, RANGES_V6_KEY};
 use crate::http::{RANGE_V4_RECORD, RANGE_V6_RECORD};
 
 #[derive(Deserialize)]
@@ -24,6 +24,7 @@ struct DecisionsResponse {
 
 #[derive(Deserialize)]
 struct Decision {
+    origin: Option<String>,
     #[serde(rename = "type")]
     decision_type: String,
     scope: String,
@@ -34,6 +35,56 @@ struct Decision {
     // address permanently.
     #[serde(default)]
     duration: String,
+}
+
+enum Target {
+    Host(String),
+    Range(RangeTable, Vec<u8>),
+    // A subnet under the Ip scope that did not come from a blocklist
+    ScopeMismatch,
+    Invalid,
+    Unsupported,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RangeTable {
+    V4,
+    V6,
+    ListV4,
+    ListV6,
+}
+
+impl Decision {
+    fn is_ban(&self) -> bool {
+        self.decision_type.eq_ignore_ascii_case("ban")
+    }
+
+    fn target(&self) -> Target {
+        let ip_scope = self.scope.eq_ignore_ascii_case("ip");
+        if !ip_scope && !self.scope.eq_ignore_ascii_case("range") {
+            return Target::Unsupported;
+        }
+        if ip_scope {
+            if let Some(key) = host_key(&self.value) {
+                return Target::Host(key);
+            }
+        }
+        let Some((is_v6, cidr)) = encode_range(&self.value) else {
+            return Target::Invalid;
+        };
+        // Only blocklists are known to ship whole networks under the Ip scope. Widening
+        // any other Ip ban could block far more clients than its author meant to
+        if ip_scope && self.origin.as_deref() != Some("lists") {
+            return Target::ScopeMismatch;
+        }
+        let table = match (ip_scope, is_v6) {
+            (false, false) => RangeTable::V4,
+            (false, true) => RangeTable::V6,
+            (true, false) => RangeTable::ListV4,
+            (true, true) => RangeTable::ListV6,
+        };
+        Target::Range(table, cidr)
+    }
 }
 
 // Serde converts each element before reading the next one. Stage only the
@@ -47,17 +98,18 @@ enum Addition {
         ttl_ms: u64,
     },
     Range {
-        is_v6: bool,
+        table: RangeTable,
         cidr: Vec<u8>,
         ttl_ms: u64,
     },
+    ScopeMismatch,
     Skip,
 }
 
 impl From<Decision> for Addition {
     fn from(d: Decision) -> Self {
         // Only bans are enforceable here. A captcha has no challenge flow
-        if !d.decision_type.eq_ignore_ascii_case("ban") {
+        if !d.is_ban() {
             log::info!(
                 "Ignoring unsupported decision type {} for {}",
                 d.decision_type,
@@ -80,27 +132,26 @@ impl From<Decision> for Addition {
                 DEFAULT_DECISION_TTL_MS as u64
             }
         };
-        match d.scope.to_lowercase().as_str() {
-            "ip" => Self::IP {
-                key: format!("{}{}", IP_DECISION_PREFIX, d.value),
+        match d.target() {
+            Target::Host(key) => Self::IP {
+                key,
                 reason: format!("{}_{}", d.decision_type, d.scenario),
                 ttl_ms,
             },
-            "range" => match encode_range(&d.value) {
-                Some((is_v6, cidr)) => Self::Range {
-                    is_v6,
-                    cidr,
-                    ttl_ms,
-                },
-                None => {
-                    log::warn!("Skipping unparseable range decision: {}", d.value);
-                    Self::Skip
-                }
+            Target::Range(table, cidr) => Self::Range {
+                table,
+                cidr,
+                ttl_ms,
             },
-            other => {
+            Target::ScopeMismatch => Self::ScopeMismatch,
+            Target::Invalid => {
+                log::warn!("Skipping unparseable IP or range decision: {}", d.value);
+                Self::Skip
+            }
+            Target::Unsupported => {
                 log::info!(
                     "Ignoring decision with unsupported scope {} for {}",
-                    other,
+                    d.scope,
                     d.value
                 );
                 Self::Skip
@@ -113,20 +164,21 @@ impl From<Decision> for Addition {
 #[serde(from = "Decision")]
 enum Removal {
     IP(String),
-    Range(bool, Vec<u8>),
+    Range(RangeTable, Vec<u8>),
     Skip,
 }
 
 impl From<Decision> for Removal {
     fn from(d: Decision) -> Self {
-        // Removals apply regardless of the original type or duration
-        match d.scope.to_lowercase().as_str() {
-            "ip" => Self::IP(format!("{}{}", IP_DECISION_PREFIX, d.value)),
-            "range" => match encode_range(&d.value) {
-                Some((is_v6, cidr)) => Self::Range(is_v6, cidr),
-                None => Self::Skip,
-            },
-            _ => Self::Skip,
+        // Only bans are stored, and LAPI tracks each type separately: the end of a
+        // captcha must not lift a ban that is still active on the same address
+        if !d.is_ban() {
+            return Self::Skip;
+        }
+        match d.target() {
+            Target::Host(key) => Self::IP(key),
+            Target::Range(table, cidr) => Self::Range(table, cidr),
+            Target::ScopeMismatch | Target::Invalid | Target::Unsupported => Self::Skip,
         }
     }
 }
@@ -146,7 +198,10 @@ const MAX_RANGE_DECISIONS: usize = 4096;
 /// independently believes it is the first and pulls the entire decision set, so an
 /// 8-worker proxy does eight full syncs on every start. Only set once the sync actually
 /// succeeds, so a failed pull is retried instead of leaving the bouncer empty.
-const STARTUP_DONE_KEY: &str = "crowdsec_startup_done";
+///
+/// The `_2` suffix makes an upgraded filter pull once more, to pick up list subnets that
+/// older versions ignored. Bans already in shared data stay enforced in the meantime.
+const STARTUP_DONE_KEY: &str = "crowdsec_startup_done_2";
 
 /// Applied when a decision's duration is missing or unparseable. Dropping the decision
 /// would fail open, and treating it as permanent is the bug this replaces, so bound it.
@@ -506,12 +561,22 @@ impl Context for CrowdSecPlugin {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
 
-        let mut v4_add = Vec::new();
-        let mut v6_add = Vec::new();
-        let mut v4_remove = Vec::new();
-        let mut v6_remove = Vec::new();
+        // Indexed by RangeTable
+        let mut range_add: [Vec<Vec<u8>>; 4] = Default::default();
+        let mut range_remove: [Vec<Vec<u8>>; 4] = Default::default();
         let mut applied = 0;
+        let mut mismatched = 0;
 
+        // Deletions go first so that a replacement in the same update survives
+        for decision in deleted {
+            match decision {
+                Removal::IP(key) => {
+                    let _ = self.set_shared_data(&key, None, None);
+                }
+                Removal::Range(table, cidr) => range_remove[table as usize].push(cidr),
+                Removal::Skip => {}
+            }
+        }
         for decision in new {
             match decision {
                 Addition::IP {
@@ -523,34 +588,37 @@ impl Context for CrowdSecPlugin {
                     let _ = self.set_shared_data(&key, Some(&value), None);
                 }
                 Addition::Range {
-                    is_v6,
+                    table,
                     cidr,
                     ttl_ms,
                 } => {
                     let record = with_expiry(now.saturating_add(ttl_ms), &cidr);
-                    if is_v6 {
-                        v6_add.push(record);
-                    } else {
-                        v4_add.push(record);
-                    }
+                    range_add[table as usize].push(record);
+                }
+                Addition::ScopeMismatch => {
+                    mismatched += 1;
+                    continue;
                 }
                 Addition::Skip => continue,
             }
             applied += 1;
         }
-        for decision in deleted {
-            match decision {
-                Removal::IP(key) => {
-                    let _ = self.set_shared_data(&key, None, None);
-                }
-                Removal::Range(true, cidr) => v6_remove.push(cidr),
-                Removal::Range(false, cidr) => v4_remove.push(cidr),
-                Removal::Skip => {}
-            }
+        if mismatched > 0 {
+            log::warn!(
+                "Skipped {} subnet decisions with scope Ip that are not from a blocklist, use scope Range",
+                mismatched
+            );
         }
 
-        self.update_range_blob(RANGES_V4_KEY, RANGE_V4_RECORD, &v4_add, &v4_remove, now);
-        self.update_range_blob(RANGES_V6_KEY, RANGE_V6_RECORD, &v6_add, &v6_remove, now);
+        for (table, key, record_size) in [
+            (RangeTable::V4, RANGES_V4_KEY, RANGE_V4_RECORD),
+            (RangeTable::V6, RANGES_V6_KEY, RANGE_V6_RECORD),
+            (RangeTable::ListV4, LIST_RANGES_V4_KEY, RANGE_V4_RECORD),
+            (RangeTable::ListV6, LIST_RANGES_V6_KEY, RANGE_V6_RECORD),
+        ] {
+            let (add, remove) = (&range_add[table as usize], &range_remove[table as usize]);
+            self.update_range_blob(key, record_size, add, remove, now);
+        }
 
         if self.pending_startup {
             let _ = self.set_shared_data(STARTUP_DONE_KEY, Some(&[1u8][..]), None);
@@ -873,8 +941,9 @@ mod tests {
         let response = serde_json::from_slice::<DecisionsResponse>(
             br#"{
             "deleted":[
-                {"type":"captcha","scope":"ip","value":"1.2.3.4","scenario":""},
-                {"type":"ban","scope":"Range","value":"10.0.0.1/8","scenario":""}
+                {"type":"Ban","scope":"ip","value":"1.2.3.4","scenario":""},
+                {"type":"ban","scope":"Range","value":"10.0.0.1/8","scenario":""},
+                {"type":"captcha","scope":"ip","value":"1.2.3.4","scenario":""}
             ],
             "new":[
                 {"type":"Ban","scope":"Ip","value":"1.2.3.4","scenario":"a\u002fb","duration":"2s"},
@@ -889,14 +958,15 @@ mod tests {
         assert!(matches!(&new[0], Addition::IP { key, reason, ttl_ms:2000 }
             if key == "ip2:1.2.3.4" && reason == "Ban_a/b"));
         assert!(
-            matches!(&new[1], Addition::Range {is_v6:true, cidr, ttl_ms:3_600_000}
+            matches!(&new[1], Addition::Range {table:RangeTable::V6, cidr, ttl_ms:3_600_000}
             if *cidr == encode_range("2001:db8::/32").unwrap().1)
         );
         assert!(matches!(new[2..], [Addition::Skip, Addition::Skip]));
         let deleted = response.deleted.unwrap();
         assert!(matches!(&deleted[0], Removal::IP(key) if key == "ip2:1.2.3.4"));
-        assert!(matches!(&deleted[1], Removal::Range(false, cidr)
+        assert!(matches!(&deleted[1], Removal::Range(RangeTable::V4, cidr)
             if *cidr == encode_range("10.0.0.0/8").unwrap().1));
+        assert!(matches!(deleted[2], Removal::Skip));
     }
 
     #[test]
@@ -955,5 +1025,43 @@ mod tests {
         assert!(parse_go_duration_ms("12").is_none());
         assert!(parse_go_duration_ms("3d").is_none());
         assert!(parse_go_duration_ms("h").is_none());
+    }
+
+    #[test]
+    fn only_blocklists_can_supply_subnets_under_ip() {
+        let decision = |scope: &str, value: &str, origin: Option<&str>| Decision {
+            origin: origin.map(str::to_string),
+            decision_type: "ban".to_string(),
+            scope: scope.to_string(),
+            value: value.to_string(),
+            scenario: String::new(),
+            duration: String::new(),
+        };
+        for (value, listed, explicit) in [
+            ("192.0.2.9/24", RangeTable::ListV4, RangeTable::V4),
+            ("2001:db8::1/32", RangeTable::ListV6, RangeTable::V6),
+        ] {
+            let cidr = encode_range(value).unwrap().1;
+            assert!(matches!(
+                decision("Ip", value, Some("lists")).target(),
+                Target::Range(table, key) if table == listed && key == cidr
+            ));
+            assert!(matches!(
+                decision("Range", value, Some("lists")).target(),
+                Target::Range(table, key) if table == explicit && key == cidr
+            ));
+            for origin in [None, Some("CAPI"), Some("cscli")] {
+                assert!(matches!(
+                    decision("Ip", value, origin).target(),
+                    Target::ScopeMismatch
+                ));
+            }
+        }
+        for value in ["192.0.2.9/33", "192.0.2.9/", "::/129", "bad/24", "bad"] {
+            assert!(matches!(
+                decision("Ip", value, Some("lists")).target(),
+                Target::Invalid
+            ));
+        }
     }
 }

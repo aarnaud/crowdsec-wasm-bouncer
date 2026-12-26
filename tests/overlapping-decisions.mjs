@@ -163,3 +163,64 @@ for (const [family, parent, child, ip, sibling, outside] of [
         vm.check(ip, 200);
     });
 }
+
+for (const [family, ip, neighbor, bits, subnet, alias] of [
+    ["IPv4", "192.0.2.9", "192.0.2.10", 32, "192.0.2.0/24", "192.0.2.77/24"],
+    ["IPv6", "2001:db8::9", "2001:db8::a", 128, "2001:db8::/32", "2001:db8::77/32"],
+]) {
+    const host = { ...ban(ip), value: `${ip}/${bits}` };
+    const listed = { ...ban(ip), value: alias, origin: "lists" };
+
+    test(family + " single-host prefix under Ip is enforced and removed", () => {
+        const vm = filter();
+        vm.sync([host]);
+        vm.check(ip, 403);
+        vm.check(neighbor, 200);
+        vm.sync([ban(ip)], [host]);
+        vm.check(ip, 403);
+        vm.sync([host], [ban(ip)]);
+        vm.check(ip, 403);
+        vm.sync([], [host]);
+        vm.check(ip, 200);
+    });
+
+    test(family + " blocklist subnet under Ip leaves an equal Range ban alone", () => {
+        const vm = filter();
+        vm.sync([{ ...listed, origin: "CAPI" }]);
+        vm.check(ip, 200);
+        vm.sync([listed]);
+        vm.check(ip, 403);
+        vm.sync([ban(subnet)]);
+        vm.sync([], [listed]);
+        vm.check(ip, 403);
+        vm.sync([listed]);
+        vm.sync([], [ban(subnet)]);
+        vm.check(ip, 403);
+        vm.sync([], [listed]);
+        vm.check(ip, 200);
+    });
+
+    // LAPI only reports the end of the longest ban for a given scope, value and type
+    test(family + " one deletion lifts every ban on that value", () => {
+        const vm = filter();
+        vm.sync([{ ...ban(ip), id: 1 }]);
+        vm.sync([{ ...ban(ip, "4h"), id: 2 }]);
+        vm.sync([], [{ ...ban(ip), id: 2 }]);
+        vm.check(ip, 200);
+    });
+
+    test(family + " the end of a captcha does not lift a ban", () => {
+        const vm = filter();
+        vm.sync([ban(ip), ban(subnet)], [{ ...ban(ip), type: "captcha" }]);
+        vm.sync([], [{ ...ban(subnet), type: "captcha" }, { ...ban(ip), type: "captcha" }]);
+        vm.check(ip, 403);
+        vm.check(neighbor, 403);
+    });
+
+    test(family + " a replacement survives the deletion in the same update", () => {
+        const vm = filter();
+        vm.sync([ban(ip)]);
+        vm.sync([ban(ip)], [ban(ip)]);
+        vm.check(ip, 403);
+    });
+}

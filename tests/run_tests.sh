@@ -543,6 +543,9 @@ echo "Seeding decisions and waiting for the bouncer to sync..."
 cscli decisions delete --all
 cscli decisions add -i 9.9.9.9 -d 2h -t ban -R integration/xff-test
 cscli decisions add -r 9.9.8.0/24 -d 2h -t ban -R integration/range-test
+# Blocklists also send single hosts as an Ip decision with a prefix
+printf '9.9.6.6/32\n' | docker compose exec -T crowdsec cscli decisions import -i - \
+    --format values --scope ip --duration 2h --reason integration/host-prefix-test
 
 # Recreated so the log window below covers exactly one boot, and so shared data starts
 # empty. Without this the startup-sync count is measured against logs that docker keeps
@@ -590,6 +593,10 @@ else
 
     assert_status "IP outside the banned CIDR range passes" 200 \
         -H "X-Forwarded-For: 9.9.7.77" \
+        "$ENVOY_LAPI_URL/get"
+
+    assert_status "Host banned as Ip scope with a /32 prefix is blocked" 403 \
+        -H "X-Forwarded-For: 9.9.6.6" \
         "$ENVOY_LAPI_URL/get"
 
     # Each worker thread runs its own WASM VM with its own copy of every struct field,
