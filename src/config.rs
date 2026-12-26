@@ -49,6 +49,10 @@ pub struct LAPIConfig {
     // raising this needs headroom in the WASM VM
     #[serde(default = "default_max_lapi_body_size_kb")]
     pub max_body_size_kb: u32,
+    // Cap on the ranges stored per table. Every request copies its table out of shared
+    // data, so this bounds request latency as well as memory
+    #[serde(default = "default_max_range_decisions")]
+    pub max_range_decisions: u32,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -94,6 +98,10 @@ fn default_max_body_size_kb() -> u32 {
 
 fn default_max_lapi_body_size_kb() -> u32 {
     32 * 1024
+}
+
+fn default_max_range_decisions() -> u32 {
+    4096
 }
 
 fn default_max_response_body_size_kb() -> u32 {
