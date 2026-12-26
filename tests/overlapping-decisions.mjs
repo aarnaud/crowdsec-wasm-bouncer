@@ -9,8 +9,10 @@ const module = new WebAssembly.Module(readFileSync(new URL(
     "../target/wasm32-wasip1/release/crowdsec_wasm_bouncer.wasm", import.meta.url
 )));
 
-function filter() {
-    const shared = new Map();
+// Pass the same map to several filters to model workers sharing one Envoy
+function filter(shared = new Map()) {
+    const hooks = {};
+    let calls = 0;
     const config = JSON.stringify({ crowdsec: {
         lapi: { enabled: true, cluster: "lapi", key: "test" },
         appsec: { enabled: false, cluster: "appsec", key: "test" },
@@ -50,11 +52,14 @@ function filter() {
             return 0;
         },
         proxy_http_call(...args) {
+            calls++;
             memory().writeUInt32LE(++token, args.at(-1));
             return 0;
         },
         proxy_get_shared_data(key, size, ptr, len, cas) {
-            const row = shared.get(read(key, size));
+            const name = read(key, size);
+            const row = shared.get(name);
+            hooks.afterRead?.(name);
             if (!row) return 1;
             memory().writeUInt32LE(row.version, cas);
             return send(row.data, ptr, len);
@@ -63,12 +68,9 @@ function filter() {
             const name = read(key, size);
             const version = shared.get(name)?.version ?? 0;
             if (cas && cas !== version) return 8; // CasMismatch
-            if (ptr) {
-                const data = Buffer.from(memory().subarray(ptr, ptr + len));
-                shared.set(name, { data, version: version + 1 });
-            } else {
-                shared.delete(name);
-            }
+            // Like Envoy, clearing a key stores an empty value and keeps its version
+            const data = Buffer.from(memory().subarray(ptr, ptr + len));
+            shared.set(name, { data, version: version + 1 });
             return 0;
         },
         proxy_send_local_response(code) { status = code; return 0; },
@@ -94,6 +96,13 @@ function filter() {
     assert.equal(wasm.proxy_on_configure(1, Buffer.byteLength(config)), 1);
 
     return {
+        hooks,
+        calls: () => calls,
+        tick() { wasm.proxy_on_tick(1); },
+        respond(add, deleted = []) {
+            body = Buffer.from(JSON.stringify({ new: add, deleted }));
+            wasm.proxy_on_http_call_response(1, token, 1, body.length, 0);
+        },
         advance(ms) { now += ms; },
         sync(add, deleted = []) {
             body = Buffer.from(JSON.stringify({ new: add, deleted }));
@@ -224,3 +233,42 @@ for (const [family, ip, neighbor, bits, subnet, alias] of [
         vm.check(ip, 403);
     });
 }
+
+test("only one worker takes the first sync lock", () => {
+    const shared = new Map();
+    const [a, b] = [filter(shared), filter(shared)];
+    a.hooks.afterRead = (name) => {
+        if (name !== "crowdsec_sync_lock") return;
+        a.hooks.afterRead = undefined;
+        b.tick();
+    };
+    a.tick();
+    assert.equal(a.calls() + b.calls(), 1);
+});
+
+test("no worker syncs while another one is storing decisions", () => {
+    const shared = new Map();
+    const [a, b] = [filter(shared), filter(shared)];
+    a.tick();
+    a.hooks.afterRead = (name) => {
+        if (name !== "crowdsec_ranges_v4_2") return;
+        a.hooks.afterRead = undefined;
+        b.tick();
+        if (b.calls()) b.respond([ban("10.0.0.0/8")]);
+    };
+    a.respond([ban("11.0.0.0/8")]);
+    assert.equal(b.calls(), 0);
+    a.check("11.0.0.1", 403);
+    b.tick();
+    b.respond([ban("10.0.0.0/8")]);
+    a.check("11.0.0.1", 403);
+    a.check("10.0.0.1", 403);
+});
+
+test("the lock is released after a failed sync", () => {
+    const vm = filter();
+    vm.tick();
+    vm.respond([{ type: "ban" }]);
+    vm.sync([ban("192.0.2.1")]);
+    vm.check("192.0.2.1", 403);
+});
