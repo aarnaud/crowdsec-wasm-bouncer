@@ -13,6 +13,7 @@ const module = new WebAssembly.Module(readFileSync(new URL(
 function filter(shared = new Map()) {
     const hooks = {};
     let calls = 0;
+    let path = "";
     const config = JSON.stringify({ crowdsec: {
         lapi: { enabled: true, cluster: "lapi", key: "test" },
         appsec: { enabled: false, cluster: "appsec", key: "test" },
@@ -53,6 +54,7 @@ function filter(shared = new Map()) {
         },
         proxy_http_call(...args) {
             calls++;
+            path = memory().toString("latin1", args[2], args[2] + args[3]);
             memory().writeUInt32LE(++token, args.at(-1));
             return 0;
         },
@@ -98,6 +100,7 @@ function filter(shared = new Map()) {
     return {
         hooks,
         calls: () => calls,
+        full: () => path.includes("startup=true"),
         tick() { wasm.proxy_on_tick(1); },
         respond(add, deleted = []) {
             body = Buffer.from(JSON.stringify({ new: add, deleted }));
@@ -271,4 +274,50 @@ test("the lock is released after a failed sync", () => {
     vm.respond([{ type: "ban" }]);
     vm.sync([ban("192.0.2.1")]);
     vm.check("192.0.2.1", 403);
+});
+
+// LAPI never repeats an update, so one that could not be used needs a full pull
+test("bans of a failed update come back with a full pull", () => {
+    const vm = filter();
+    vm.sync([ban("192.0.2.1")]);
+    assert.ok(vm.full());
+    vm.sync([]);
+    assert.ok(!vm.full());
+    vm.sync([{ type: "ban" }]);
+    vm.check("192.0.2.1", 403);
+    vm.sync([ban("192.0.2.1"), ban("192.0.2.2")]);
+    assert.ok(vm.full());
+    vm.check("192.0.2.2", 403);
+    vm.sync([]);
+    assert.ok(!vm.full());
+});
+
+test("new bans keep arriving while full pulls fail", () => {
+    const vm = filter();
+    vm.sync([]);
+    vm.sync([{ type: "ban" }]);
+    vm.sync([{ type: "ban" }]);
+    assert.ok(vm.full());
+    for (let i = 1; i < 60; i++) {
+        vm.advance(10_000);
+        vm.sync([ban("192.0.2." + i)]);
+        assert.ok(!vm.full());
+        vm.check("192.0.2." + i, 403);
+    }
+    vm.advance(10_000);
+    vm.sync([]);
+    assert.ok(vm.full());
+    vm.sync([]);
+    assert.ok(!vm.full());
+});
+
+test("another worker recovers an update whose response never came", () => {
+    const shared = new Map();
+    const [a, b] = [filter(shared), filter(shared)];
+    a.sync([]);
+    a.tick();
+    b.advance(121_000);
+    b.sync([ban("192.0.2.1")]);
+    assert.ok(b.full());
+    a.check("192.0.2.1", 403);
 });
