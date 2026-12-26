@@ -296,6 +296,7 @@ fn parse_lock_timestamp(data: &[u8]) -> Option<u64> {
     Some(u64::from_be_bytes(bytes))
 }
 
+const SYNC_LOCK_KEY: &str = "crowdsec_sync_lock";
 const LAST_SUCCESS_KEY: &str = "crowdsec_lapi_last_success_ms";
 
 #[derive(Default)]
@@ -503,6 +504,15 @@ impl CrowdSecPlugin {
         );
     }
 
+    // Shared data has no "create if absent": a write to a missing key always succeeds, so
+    // several workers could take the first lock at once. Creating the key while loading,
+    // before any tick, gives every later attempt a version to compare against
+    fn create_sync_lock(&self) {
+        if self.get_shared_data(SYNC_LOCK_KEY).0.is_none() {
+            let _ = self.set_shared_data(SYNC_LOCK_KEY, Some(&[]), None);
+        }
+    }
+
     fn sync_decisions(&mut self) {
         let config = match &self.config {
             Some(c) => c,
@@ -514,10 +524,8 @@ impl CrowdSecPlugin {
         }
 
         // Use SharedData CAS to prevent multiple threads syncing simultaneously
-        let sync_lock_key = "crowdsec_sync_lock";
-
         // Try to acquire lock atomically
-        let (lock_data, cas) = self.get_shared_data(sync_lock_key);
+        let (lock_data, cas) = self.get_shared_data(SYNC_LOCK_KEY);
         let now = self
             .get_current_time()
             .duration_since(UNIX_EPOCH)
@@ -542,7 +550,7 @@ impl CrowdSecPlugin {
         // Try to set lock with CAS - only one thread will succeed. The CAS also settles
         // the race when several workers spot the same stale lock at once.
         if self
-            .set_shared_data(sync_lock_key, Some(&now.to_be_bytes()), cas)
+            .set_shared_data(SYNC_LOCK_KEY, Some(&now.to_be_bytes()), cas)
             .is_err()
         {
             log::debug!("Failed to acquire sync lock, another thread won");
@@ -572,89 +580,14 @@ impl CrowdSecPlugin {
                 log::error!("failed to dispatch LAPI call: {:?}", e);
                 // Release lock on error
                 let mut stats = SyncStats::default();
-                stats.record_write(self.set_shared_data(sync_lock_key, None, None));
+                stats.record_write(self.set_shared_data(SYNC_LOCK_KEY, None, None));
                 self.report_sync(stats, Some("dispatch"));
             }
         }
     }
 
-    // An empty delta must leave both the blob and its CAS untouched
-    fn update_range_blob(
-        &self,
-        key: &str,
-        record_size: usize,
-        add: &[Vec<u8>],
-        remove: &[Vec<u8>],
-        now: u64,
-        stats: &mut SyncStats,
-    ) {
-        if add.is_empty() && remove.is_empty() {
-            return;
-        }
-        let limit = self
-            .config
-            .as_ref()
-            .map(|c| c.crowdsec.lapi.max_range_decisions as usize)
-            .unwrap_or_default();
-        let (existing, cas) = self.get_shared_data(key);
-        let RangeUpdate {
-            blob,
-            dropped,
-            accepted,
-            capped,
-        } = merge_range_records(
-            existing.as_deref().unwrap_or_default(),
-            record_size,
-            add,
-            remove,
-            now,
-            limit,
-        );
-        stats.capped += capped;
-        if capped > 0 {
-            log::error!(
-                "Range decision cap ({}) reached for {}, {} ranges are not enforced. Raise lapi.max_range_decisions (at most {}) or reduce the blocklist",
-                limit,
-                key,
-                capped,
-                MAX_RANGE_DECISIONS_CEILING
-            );
-        }
-        let count = blob.len() / record_size;
-        if !stats.record_write(self.set_shared_data(key, Some(&blob), cas)) {
-            log::error!("Failed to update range blob {} (CAS conflict)", key);
-        } else {
-            stats.applied += accepted;
-            log::info!(
-                "Range blob {} now holds {} entries ({} expired or removed)",
-                key,
-                count,
-                dropped
-            );
-        }
-    }
-}
-
-impl Context for CrowdSecPlugin {
-    fn on_http_call_response(
-        &mut self,
-        _token_id: u32,
-        _num_headers: usize,
-        body_size: usize,
-        _num_trailers: usize,
-    ) {
-        let mut stats = SyncStats {
-            bytes: body_size,
-            ..SyncStats::default()
-        };
-        // Always release the sync lock when done
-        let release_result = self.set_shared_data("crowdsec_sync_lock", None, None);
-        if stats.record_write(release_result) {
-            log::info!("Released sync lock");
-        } else {
-            log::error!("Failed to release sync lock: {:?}", release_result);
-        }
-
+    // Store the decisions of a completed LAPI call, or return why nothing was applied
+    fn apply_response(&self, body_size: usize, stats: &mut SyncStats) -> Option<&'static str> {
         let status = self
             .get_http_call_response_header(":status")
             .unwrap_or_else(|| "503".to_string())
@@ -667,8 +600,7 @@ impl Context for CrowdSecPlugin {
                 "LAPI decision endpoint returned unexpected status: {}",
                 status
             );
-            self.report_sync(stats, Some("http"));
-            return;
+            return Some("http");
         }
 
         let max_body = self.response_limit();
@@ -682,8 +614,7 @@ impl Context for CrowdSecPlugin {
                 body_size,
                 max_body
             );
-            self.report_sync(stats, Some("oversize"));
-            return;
+            return Some("oversize");
         }
 
         let body = if body_size > 0 {
@@ -696,8 +627,7 @@ impl Context for CrowdSecPlugin {
             Some(b) => b,
             None => {
                 log::error!("failed to get LAPI decisions response body");
-                self.report_sync(stats, Some("body"));
-                return;
+                return Some("body");
             }
         };
 
@@ -705,8 +635,7 @@ impl Context for CrowdSecPlugin {
             Ok(r) => r,
             Err(e) => {
                 log::error!("failed to parse LAPI decisions response: {:?}", e);
-                self.report_sync(stats, Some("json"));
-                return;
+                return Some("json");
             }
         };
 
@@ -785,7 +714,7 @@ impl Context for CrowdSecPlugin {
             (RangeTable::ListV6, LIST_RANGES_V6_KEY, RANGE_V6_RECORD),
         ] {
             let (add, remove) = (&range_add[table as usize], &range_remove[table as usize]);
-            self.update_range_blob(key, record_size, add, remove, now, &mut stats);
+            self.update_range_blob(key, record_size, add, remove, now, stats);
         }
 
         if self.pending_startup
@@ -800,8 +729,93 @@ impl Context for CrowdSecPlugin {
             stats.applied,
             deleted_count
         );
-        self.report_sync(stats, None);
-        self.pending_startup = false;
+        None
+    }
+
+    // An empty delta must leave both the blob and its CAS untouched
+    fn update_range_blob(
+        &self,
+        key: &str,
+        record_size: usize,
+        add: &[Vec<u8>],
+        remove: &[Vec<u8>],
+        now: u64,
+        stats: &mut SyncStats,
+    ) {
+        if add.is_empty() && remove.is_empty() {
+            return;
+        }
+        let limit = self
+            .config
+            .as_ref()
+            .map(|c| c.crowdsec.lapi.max_range_decisions as usize)
+            .unwrap_or_default();
+        let (existing, cas) = self.get_shared_data(key);
+        let RangeUpdate {
+            blob,
+            dropped,
+            accepted,
+            capped,
+        } = merge_range_records(
+            existing.as_deref().unwrap_or_default(),
+            record_size,
+            add,
+            remove,
+            now,
+            limit,
+        );
+        stats.capped += capped;
+        if capped > 0 {
+            log::error!(
+                "Range decision cap ({}) reached for {}, {} ranges are not enforced. Raise lapi.max_range_decisions (at most {}) or reduce the blocklist",
+                limit,
+                key,
+                capped,
+                MAX_RANGE_DECISIONS_CEILING
+            );
+        }
+        let count = blob.len() / record_size;
+        if !stats.record_write(self.set_shared_data(key, Some(&blob), cas)) {
+            log::error!("Failed to update range blob {} (CAS conflict)", key);
+        } else {
+            stats.applied += accepted;
+            log::info!(
+                "Range blob {} now holds {} entries ({} expired or removed)",
+                key,
+                count,
+                dropped
+            );
+        }
+    }
+}
+
+impl Context for CrowdSecPlugin {
+    fn on_http_call_response(
+        &mut self,
+        _token_id: u32,
+        _num_headers: usize,
+        body_size: usize,
+        _num_trailers: usize,
+    ) {
+        let mut stats = SyncStats {
+            bytes: body_size,
+            ..SyncStats::default()
+        };
+        let failure = self.apply_response(body_size, &mut stats);
+
+        // Always release the sync lock, but only once the decisions are stored. Another
+        // worker syncing in between could overwrite them or repeat the startup pull
+        let release_result = self.set_shared_data(SYNC_LOCK_KEY, None, None);
+        if stats.record_write(release_result) {
+            log::info!("Released sync lock");
+        } else {
+            log::error!("Failed to release sync lock: {:?}", release_result);
+        }
+
+        self.report_sync(stats, failure);
+        if failure.is_none() {
+            self.pending_startup = false;
+        }
     }
 }
 
@@ -905,6 +919,7 @@ impl RootContext for CrowdSecPlugin {
 
                         // Schedule periodic sync
                         let sync_millis = (config.crowdsec.lapi.sync_freq as u64) * 1000;
+                        self.create_sync_lock();
                         self.set_tick_period(Duration::from_millis(sync_millis));
 
                         self.config = Some(config);
