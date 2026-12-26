@@ -112,6 +112,7 @@ assert_h2_trailer_status() {
 
     local status
     status=$(docker run --rm --network "$TRAILER_NETWORK" \
+        -e PIP_INDEX_URL -e PIP_TRUSTED_HOST \
         -v "$(pwd)/h2_trailer_client.py:/h2_trailer_client.py:ro" \
         python:3-alpine sh -c "pip install -q h2 >/dev/null 2>&1 && python3 /h2_trailer_client.py \
         '$TRAILER_TARGET_SERVICE' '$TRAILER_TARGET_PORT' /post \"$body\"" 2>/dev/null) || true
