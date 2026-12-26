@@ -198,7 +198,7 @@ const MAX_LAPI_RESPONSE_BODY_SIZE: usize = 32 * 1024 * 1024;
 /// bound, one oversized blocklist would slow down every request on every worker.
 const MAX_RANGE_DECISIONS_CEILING: u32 = 65_536;
 
-/// Shared-data flag marking the full `startup=true` pull as done.
+/// Shared-data record of how complete the stored decisions are, see `Snapshot`.
 ///
 /// It lives in shared data rather than a struct field because every worker thread runs
 /// its own WASM VM with its own copy of those fields: a per-instance flag means each VM
@@ -209,6 +209,34 @@ const MAX_RANGE_DECISIONS_CEILING: u32 = 65_536;
 /// The `_2` suffix makes an upgraded filter pull once more, to pick up list subnets that
 /// older versions ignored. Bans already in shared data stay enforced in the meantime.
 const STARTUP_DONE_KEY: &str = "crowdsec_startup_done_2";
+
+const SNAPSHOT_COMPLETE: &[u8] = &[1];
+
+/// Time between full pulls while recovery keeps failing. A list that no longer fits
+/// lapi.max_body_size_kb would otherwise be requested on every tick, and new bans would
+/// stop arriving altogether.
+const RECOVERY_RETRY_MS: u64 = 600_000;
+
+/// LAPI sends each change once and moves on as soon as the response is sent, even when it
+/// never arrives or cannot be used. Any failed update can therefore hide bans for good,
+/// and only a full pull brings them back.
+#[derive(Debug, PartialEq)]
+enum Snapshot {
+    /// No full pull has succeeded yet, so each sync must be one
+    Missing,
+    Complete,
+    /// An update may have been lost. Holds the time from which to try a full pull
+    Incomplete(u64),
+}
+
+impl Snapshot {
+    fn parse(value: Option<&[u8]>) -> Self {
+        match value {
+            None | Some([]) => Self::Missing,
+            Some(value) => parse_lock_timestamp(value).map_or(Self::Complete, Self::Incomplete),
+        }
+    }
+}
 
 /// Applied when a decision's duration is missing or unparseable. Dropping the decision
 /// would fail open, and treating it as permanent is the bug this replaces, so bound it.
@@ -367,6 +395,8 @@ pub struct CrowdSecPlugin {
     config: Option<Config>,
     /// Whether the sync currently in flight from this VM is the startup pull
     pending_startup: bool,
+    /// Whether success of the sync in flight leaves no earlier update missing
+    pending_complete: bool,
     ranges: Rc<RefCell<RangeCache>>,
 }
 
@@ -438,6 +468,7 @@ impl CrowdSecPlugin {
         Self {
             config: None,
             pending_startup: false,
+            pending_complete: false,
             pending_since: 0,
             ranges: Rc::default(),
         }
@@ -559,9 +590,23 @@ impl CrowdSecPlugin {
 
         // Decided here, under the lock, from shared state rather than a per-VM field, so
         // only one worker's VM performs the full pull
-        let (startup_flag, _) = self.get_shared_data(STARTUP_DONE_KEY);
-        let startup = !matches!(startup_flag, Some(ref v) if !v.is_empty());
+        let snapshot = Snapshot::parse(self.get_shared_data(STARTUP_DONE_KEY).0.as_deref());
+        // Recorded before the call: if this worker never handles the response, the next one
+        // to sync still knows that an update may be lost
+        let (startup, retry_at) = match snapshot {
+            Snapshot::Missing => (true, None),
+            Snapshot::Complete => (false, Some(now)),
+            Snapshot::Incomplete(retry_at) if now >= retry_at => {
+                log::warn!("An earlier LAPI update may be lost, requesting all decisions again");
+                (true, Some(now.saturating_add(RECOVERY_RETRY_MS)))
+            }
+            Snapshot::Incomplete(_) => (false, None),
+        };
+        if let Some(retry_at) = retry_at {
+            let _ = self.set_shared_data(STARTUP_DONE_KEY, Some(&retry_at.to_be_bytes()), None);
+        }
         self.pending_startup = startup;
+        self.pending_complete = startup || snapshot == Snapshot::Complete;
         self.pending_since = now;
 
         log::info!("Lock acquired, starting sync (startup={})", startup);
@@ -717,8 +762,16 @@ impl CrowdSecPlugin {
             self.update_range_blob(key, record_size, add, remove, now, stats);
         }
 
-        if self.pending_startup
-            && stats.record_write(self.set_shared_data(STARTUP_DONE_KEY, Some(&[1u8][..]), None))
+        // Invalid or capped entries would come back the same in a full pull, but a failed
+        // write is worth another try
+        if self.pending_complete
+            && stats.write_errors + stats.cas_conflicts == 0
+            && stats.record_write(self.set_shared_data(
+                STARTUP_DONE_KEY,
+                Some(SNAPSHOT_COMPLETE),
+                None,
+            ))
+            && self.pending_startup
         {
             log::info!("Startup decision pull complete; other workers will sync incrementally");
         }
@@ -1200,6 +1253,18 @@ mod tests {
             br#"{"new":[]} trailing"#,
         ] {
             assert!(serde_json::from_slice::<DecisionsResponse>(body).is_err());
+        }
+    }
+
+    #[test]
+    fn snapshot_state_round_trips() {
+        for (value, expected) in [
+            (None, Snapshot::Missing),
+            (Some(&[][..]), Snapshot::Missing),
+            (Some(SNAPSHOT_COMPLETE), Snapshot::Complete),
+            (Some(&42u64.to_be_bytes()[..]), Snapshot::Incomplete(42)),
+        ] {
+            assert_eq!(Snapshot::parse(value), expected);
         }
     }
 

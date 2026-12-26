@@ -123,6 +123,13 @@ out `Range` decisions. From any other origin such a subnet is skipped with a war
 scope `Range` for intentional subnet bans. `Ip` decisions written as `/32` or `/128` match
 that single host.
 
+### Recovering from failed syncs
+
+LAPI sends each change once, even if the response is lost on the way or cannot be used.
+After a failed sync the filter therefore requests all decisions again. If that fails too,
+it goes back to incremental syncs, so that new bans keep arriving, and tries another full
+pull every 10 minutes. Bans that are already stored stay enforced throughout.
+
 ### LAPI sync diagnostics
 
 Each dispatch failure or completed response emits one `LAPI sync` summary.
@@ -141,9 +148,8 @@ themselves mark a sync partial.
 
 `last_success_ms` is the most recent complete sync time shared by all workers
 in Unix milliseconds, or zero before the first success. A partial response
-can still update some bans, and a later complete sync does not mean that bans
-skipped earlier were recovered. These diagnostics leave startup and enforcement
-behavior unchanged.
+can still update some bans. A later success does not mean that bans skipped as invalid
+or over the cap were recovered. These diagnostics do not change enforcement.
 
 ## Project Structure
 
