@@ -108,11 +108,17 @@ time. Check the proxy log on startup if the filter does not come up.
 
 `Ip` and `Range` scoped `ban` decisions are enforced. Other scopes (`Country`, `AS`) and
 other decision types (including `captcha`) are synced-but-ignored rather than treated as
-hard blocks, and are logged when seen. Range decisions are capped at 4096 per address
-family.
+hard blocks, and are logged when seen. `lapi.max_range_decisions` caps the
+stored range decisions per address family. It defaults to 4096 and accepts 1 to 65536.
+
+Once a table is full, new ranges are not enforced and an error is logged, while ranges
+already stored keep being refreshed. Expired and deleted ranges free their place.
+Lowering the limit does not evict stored bans. Every request copies the table for its
+address family, so a larger limit adds latency and memory use to each worker: in a
+simulated host, a full table of 65536 ranges cost about 0.3 to 0.5 ms per request.
 
 Some blocklists send subnets with scope `Ip`. These are enforced only when the decision
-origin is `lists`, and have their own cap of 4096 per address family so they cannot crowd
+origin is `lists`, and have their own tables with the same cap, so they cannot crowd
 out `Range` decisions. From any other origin such a subnet is skipped with a warning: use
 scope `Range` for intentional subnet bans. `Ip` decisions written as `/32` or `/128` match
 that single host.
@@ -127,7 +133,7 @@ dispatch through processing. A dispatch failure has status and size zero.
 The `new_` and `deleted_` fields count valid inputs by family and scope
 (`ip4`, `ip6`, `range4`, `range6`) after filtering. `applied` counts added
 or refreshed decisions written successfully, including duplicate updates.
-`capped` counts the unprocessed tail after the first range over the family cap.
+`capped` counts the new ranges left out because their table was full.
 Malformed addresses or ranges, cap overflow, write errors and CAS conflicts
 mark a sync partial. Elapsed bans, unsupported entries (including subnets
 skipped under scope `Ip`) and fallback TTLs have separate counters and do not by
@@ -166,7 +172,8 @@ Edit `config.json` or inline in `envoy.yaml`:
         "enabled": true,
         "cluster": "crowdsec_lapi",
         "host": "",
-        "sync_freq": 10
+        "sync_freq": 10,
+        "max_range_decisions": 4096
       },
       "appsec": {
         "enabled": true,

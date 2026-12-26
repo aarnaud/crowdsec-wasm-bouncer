@@ -194,8 +194,9 @@ impl From<Decision> for Removal {
 /// body_size, while staying well above realistic blocklist sizes.
 const MAX_LAPI_RESPONSE_BODY_SIZE: usize = 32 * 1024 * 1024;
 
-/// Bound shared-data copies and the worker index size per address family
-const MAX_RANGE_DECISIONS: usize = 4096;
+/// Highest accepted lapi.max_range_decisions. There is no unlimited setting: without a
+/// bound, one oversized blocklist would slow down every request on every worker.
+const MAX_RANGE_DECISIONS_CEILING: u32 = 65_536;
 
 /// Shared-data flag marking the full `startup=true` pull as done.
 ///
@@ -372,7 +373,7 @@ struct RangeUpdate {
     blob: Vec<u8>,
     dropped: usize,
     accepted: usize,
-    // Additions left out once the table was full
+    // New ranges left out because the table was full
     capped: usize,
 }
 
@@ -384,6 +385,7 @@ fn merge_range_records(
     add: &[Vec<u8>],
     remove: &[Vec<u8>],
     now: u64,
+    limit: usize,
 ) -> RangeUpdate {
     let removals: HashSet<_> = remove.iter().map(Vec::as_slice).collect();
     let mut records = Vec::with_capacity(existing.len() / record_size);
@@ -399,22 +401,22 @@ fn merge_range_records(
     let mut accepted = 0;
     let mut capped = 0;
     if !add.is_empty() {
-        let mut positions =
-            HashMap::with_capacity((records.len() + add.len()).min(MAX_RANGE_DECISIONS));
+        let mut positions = HashMap::with_capacity((records.len() + add.len()).min(limit));
         for (index, record) in records.iter().enumerate() {
             if let Some((_, cidr)) = split_expiry(record) {
                 positions.entry(cidr).or_insert(index);
             }
         }
-        for (index, record) in add.iter().enumerate() {
+        for record in add {
             let Some((_, cidr)) = split_expiry(record) else {
                 continue;
             };
             if let Some(&position) = positions.get(cidr) {
                 records[position] = record.as_slice();
-            } else if records.len() >= MAX_RANGE_DECISIONS {
-                capped = add.len() - index;
-                break;
+            } else if records.len() >= limit {
+                // Keep going: a later entry may refresh a ban that is already stored
+                capped += 1;
+                continue;
             } else {
                 positions.insert(cidr, records.len());
                 records.push(record.as_slice());
@@ -589,6 +591,11 @@ impl CrowdSecPlugin {
         if add.is_empty() && remove.is_empty() {
             return;
         }
+        let limit = self
+            .config
+            .as_ref()
+            .map(|c| c.crowdsec.lapi.max_range_decisions as usize)
+            .unwrap_or_default();
         let (existing, cas) = self.get_shared_data(key);
         let RangeUpdate {
             blob,
@@ -601,13 +608,16 @@ impl CrowdSecPlugin {
             add,
             remove,
             now,
+            limit,
         );
         stats.capped += capped;
         if capped > 0 {
             log::error!(
-                "Range decision cap ({}) reached for {}, dropping further ranges",
-                MAX_RANGE_DECISIONS,
-                key
+                "Range decision cap ({}) reached for {}, {} ranges are not enforced. Raise lapi.max_range_decisions (at most {}) or reduce the blocklist",
+                limit,
+                key,
+                capped,
+                MAX_RANGE_DECISIONS_CEILING
             );
         }
         let count = blob.len() / record_size;
@@ -838,6 +848,15 @@ impl RootContext for CrowdSecPlugin {
                                 log::error!("lapi.sync_freq must be greater than 0");
                                 return false;
                             }
+                            if !(1..=MAX_RANGE_DECISIONS_CEILING)
+                                .contains(&config.crowdsec.lapi.max_range_decisions)
+                            {
+                                log::error!(
+                                    "lapi.max_range_decisions must be between 1 and {}",
+                                    MAX_RANGE_DECISIONS_CEILING
+                                );
+                                return false;
+                            }
                         }
                         if config.crowdsec.appsec.enabled {
                             if config.crowdsec.appsec.cluster.is_empty() {
@@ -926,6 +945,8 @@ mod tests {
     use std::hint::black_box;
     use std::time::Instant;
 
+    const LIMIT: usize = 4096;
+
     fn range_record(width: usize, id: usize, expiry: u64) -> Vec<u8> {
         let text = if width == RANGE_V4_RECORD {
             format!("10.{}.{}.1/24", id / 256, id % 256)
@@ -942,6 +963,7 @@ mod tests {
         add: &[Vec<u8>],
         remove: &[Vec<u8>],
         now: u64,
+        limit: usize,
     ) -> RangeUpdate {
         let mut records: Vec<_> = existing.chunks_exact(width).collect();
         let before = records.len();
@@ -952,7 +974,7 @@ mod tests {
         let dropped = before - records.len();
         let mut accepted = 0;
         let mut capped = 0;
-        for (index, record) in add.iter().enumerate() {
+        for record in add {
             let Some((_, key)) = split_expiry(record) else {
                 continue;
             };
@@ -961,9 +983,9 @@ mod tests {
                 .position(|row| split_expiry(row).unwrap().1 == key)
             {
                 records[pos] = record;
-            } else if records.len() >= MAX_RANGE_DECISIONS {
-                capped = add.len() - index;
-                break;
+            } else if records.len() >= limit {
+                capped += 1;
+                continue;
             } else {
                 records.push(record);
             }
@@ -990,7 +1012,7 @@ mod tests {
             };
             let remove = vec![encode_range(alias).unwrap().1];
             let add = vec![row(1, 50), row(2, 60), row(4, 70), row(2, 80), vec![0]];
-            let update = merge_range_records(&existing, width, &add, &remove, 10);
+            let update = merge_range_records(&existing, width, &add, &remove, 10, LIMIT);
             assert_eq!(
                 update.blob,
                 [row(2, 80), row(3, 30), row(1, 50), row(4, 70)].concat()
@@ -999,8 +1021,8 @@ mod tests {
             assert_eq!((update.accepted, update.capped), (4, 0));
             for adds in [&add[..], &[]] {
                 for deletes in [&remove[..], &[]] {
-                    let expected = linear_merge(&existing, width, adds, deletes, 10);
-                    let actual = merge_range_records(&existing, width, adds, deletes, 10);
+                    let expected = linear_merge(&existing, width, adds, deletes, 10, LIMIT);
+                    let actual = merge_range_records(&existing, width, adds, deletes, 10, LIMIT);
                     assert_eq!(actual.blob, expected.blob);
                     assert_eq!(actual.dropped, expected.dropped);
                     assert_eq!(actual.accepted, expected.accepted);
@@ -1011,25 +1033,38 @@ mod tests {
     }
 
     #[test]
-    fn refresh_at_capacity_stops_at_first_overflow() {
+    fn a_custom_limit_applies_without_evicting_live_bans() {
         for width in [RANGE_V4_RECORD, RANGE_V6_RECORD] {
-            let mut rows: Vec<_> = (0..MAX_RANGE_DECISIONS)
-                .map(|i| range_record(width, i, 20))
-                .collect();
+            let rows: Vec<_> = (0..LIMIT + 1).map(|i| range_record(width, i, 20)).collect();
+            let update = merge_range_records(&[], width, &rows, &[], 10, LIMIT + 1);
+            assert_eq!((update.accepted, update.capped), (LIMIT + 1, 0));
+            assert_eq!(update.blob, rows.concat());
+
+            let stored = rows[..3].concat();
+            let update = merge_range_records(&stored, width, &rows[3..4], &[], 10, 1);
+            assert_eq!((update.accepted, update.capped), (0, 1));
+            assert_eq!(update.blob, stored);
+        }
+    }
+
+    #[test]
+    fn refresh_after_an_overflow_is_kept() {
+        for width in [RANGE_V4_RECORD, RANGE_V6_RECORD] {
+            let mut rows: Vec<_> = (0..LIMIT).map(|i| range_record(width, i, 20)).collect();
             let existing = rows.concat();
             let add = [
                 range_record(width, 0, 30),
-                range_record(width, MAX_RANGE_DECISIONS, 40),
+                range_record(width, LIMIT, 40),
                 range_record(width, 1, 50),
             ];
             rows[0] = add[0].clone();
-            let update = merge_range_records(&existing, width, &add, &[], 10);
-            assert_eq!((update.accepted, update.capped), (1, 2));
+            rows[1] = add[2].clone();
+            let update = merge_range_records(&existing, width, &add, &[], 10, LIMIT);
+            assert_eq!((update.accepted, update.capped), (2, 1));
             assert_eq!(update.blob, rows.concat());
             let remove = [split_expiry(&rows[2]).unwrap().1.to_vec()];
-            let update = merge_range_records(&existing, width, &add, &remove, 10);
+            let update = merge_range_records(&existing, width, &add, &remove, 10, LIMIT);
             rows.remove(2);
-            rows[1] = add[2].clone();
             rows.push(add[1].clone());
             assert_eq!((update.accepted, update.capped), (3, 0));
             assert_eq!(update.blob, rows.concat());
@@ -1054,8 +1089,8 @@ mod tests {
                     ("remove", &blob[..], &[][..], &remove[..]),
                     ("mixed", &blob[..], &refresh[..], &remove[..n / 2]),
                 ] {
-                    let original = linear_merge(old, width, add, del, 10);
-                    let indexed = merge_range_records(old, width, add, del, 10);
+                    let original = linear_merge(old, width, add, del, 10, LIMIT);
+                    let indexed = merge_range_records(old, width, add, del, 10, LIMIT);
                     assert_eq!(original.blob, indexed.blob);
                     assert_eq!(original.dropped, indexed.dropped);
                     assert_eq!(original.capped, indexed.capped);
@@ -1066,7 +1101,7 @@ mod tests {
                         for sample in &mut samples {
                             let start = Instant::now();
                             for _ in 0..repeats {
-                                black_box(merge(black_box(old), width, add, del, 10));
+                                black_box(merge(black_box(old), width, add, del, 10, LIMIT));
                             }
                             *sample = start.elapsed().as_nanos() / repeats as u128;
                         }
