@@ -75,6 +75,12 @@ function filter() {
         proxy_log: () => 0,
         proxy_set_tick_period_milliseconds: () => 0,
         proxy_set_effective_context: () => 0,
+        environ_sizes_get(count, size) {
+            memory().writeUInt32LE(0, count);
+            memory().writeUInt32LE(0, size);
+            return 0;
+        },
+        environ_get: () => 0,
         random_get(ptr, len) { memory().fill(42, ptr, ptr + len); return 0; },
     };
     const imports = {};
