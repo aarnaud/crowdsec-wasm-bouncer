@@ -1394,7 +1394,22 @@ impl HttpContext for CrowdSecHttpContext {
         // call is never dispatched at all and the request passes completely uninspected.
         log::debug!("Request trailers received, finalizing AppSec dispatch");
         self.finalize_and_dispatch(true);
+        // Letting the trailers through would release the whole held request
+        if self.hold_request && !self.appsec_done {
+            return Action::Pause;
+        }
         Action::Continue
+    }
+
+    fn on_log(&mut self) {
+        // Expected now and then, when a client gives up while sending the body
+        if self.hold_request && !self.appsec_pending && !self.appsec_done && !self.rejected {
+            log::warn!(
+                "Challenge request from {} ended before its body reached AppSec. If this happens \
+                 every time, set allow_on_headers_stop_iteration in the Envoy plugin config",
+                self.ip
+            );
+        }
     }
 
     fn on_http_response_body(&mut self, _body_size: usize, _end_of_stream: bool) -> Action {

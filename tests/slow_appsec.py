@@ -13,7 +13,8 @@ Envoy's connection buffer until it 413s), and blocks by calling send_http_respon
 response encoding. If a local reply does not reliably win against an in-flight upstream
 response, blocks fail silently and the client is served the origin's body instead.
 
-Verdict is keyed off the request URI: anything containing "block" gets a 403.
+Verdict is keyed off the request URI: anything containing "block" gets a 403. So does a
+challenge submission whose body did not arrive whole.
 """
 
 import http.server
@@ -29,15 +30,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
-        if length:
-            self.rfile.read(length)
+        body = self.rfile.read(length)
 
         uri = self.headers.get("X-Crowdsec-Appsec-Uri", "")
+        challenge = uri.startswith("/crowdsec-internal/")
+        blocked = "block" in uri or (challenge and body != b"a=1&b=2")
         time.sleep(DELAY_SECONDS)
 
         # Empty body, so the filter falls back to a classic block rather than trying to
         # parse a challenge envelope
-        self.send_response(403 if "block" in uri else 200)
+        self.send_response(403 if blocked else 200)
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -52,6 +54,7 @@ class EagerOrigin(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def do_POST(self):
+        print(f"origin got {self.path}", flush=True)
         self.send_response(405)
         self.send_header("Content-Length", "0")
         self.send_header("Connection", "close")

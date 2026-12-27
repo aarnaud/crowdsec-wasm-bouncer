@@ -44,8 +44,9 @@ truncated, and the visitor sees "Verification failed". Set both:
 - `"hold_challenge_requests": true` in the `appsec` section of this filter's config
 - `allow_on_headers_stop_iteration: true` in the Envoy wasm plugin `config`
 
-Never set the first without the second: those requests would hang. Only challenge paths
-are held, other requests stream as before and no buffer filter is needed.
+Never set the first without the second: those requests would hang, and the filter logs a
+warning when they end. Only challenge paths are held, other requests stream as before and
+no buffer filter is needed.
 
 ### Body inspection is capped
 
