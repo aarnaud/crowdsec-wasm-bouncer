@@ -9,14 +9,14 @@ WORKDIR /build
 RUN rustup target add wasm32-wasip1
 
 # Copy Cargo files
-COPY Cargo.toml build.rs ./
+COPY Cargo.toml Cargo.lock build.rs ./
 COPY .cargo/ ./.cargo/
 
 # Copy source code
 COPY src/ ./src/
 
 # Build WASM plugin
-RUN cargo build --target wasm32-wasip1 --release
+RUN cargo build --locked --target wasm32-wasip1 --release
 
 # Stage 2: Create minimal image with only the WASM file
 FROM scratch
