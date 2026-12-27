@@ -108,6 +108,8 @@ assert_h2_trailer_status() {
     local description="$1"
     local expected="$2"
     local body="$3"
+    local service="${4:-$TRAILER_TARGET_SERVICE}"
+    local path="${5:-/post}"
     TOTAL=$((TOTAL + 1))
 
     local status
@@ -115,7 +117,7 @@ assert_h2_trailer_status() {
         -e PIP_INDEX_URL -e PIP_TRUSTED_HOST \
         -v "$(pwd)/h2_trailer_client.py:/h2_trailer_client.py:ro" \
         python:3-alpine sh -c "pip install -q h2 >/dev/null 2>&1 && python3 /h2_trailer_client.py \
-        '$TRAILER_TARGET_SERVICE' '$TRAILER_TARGET_PORT' /post \"$body\"" 2>/dev/null) || true
+        '$service' '$TRAILER_TARGET_PORT' '$path' \"$body\"" 2>/dev/null) || true
     status="${status:-no-response}"
 
     if [ "$status" = "$expected" ]; then
@@ -697,6 +699,13 @@ slow_post() {
         curl -s -o /dev/null -w '%{http_code}' -m 20 -X POST -T - "$@" 2>/dev/null || true
 }
 
+# Sends the whole body with a Content-Length: Envoy can hand the filter the headers and the
+# body together, which is what browsers on a fast link send and slow_post never produces
+whole_post() {
+    curl -s -o /dev/null -w '%{http_code}' -m 20 -X POST \
+        -H 'Content-Type: application/x-www-form-urlencoded' --data 'a=1&b=2' "$@" 2>/dev/null || true
+}
+
 for proto in --http1.1 --http2-prior-knowledge; do
     assert_equals "$proto: early origin response does not beat a block" 403 \
         "$(slow_post $proto "$ENVOY_SLOW_URL/eager?block=1")"
@@ -704,6 +713,11 @@ for proto in --http1.1 --http2-prior-knowledge; do
         "$(slow_post $proto "$ENVOY_SLOW_URL/eager")"
     assert_equals "$proto: slow challenge submission gets the AppSec verdict" 403 \
         "$(slow_post $proto "$ENVOY_SLOW_URL/crowdsec-internal/challenge/submit?block=1")"
+    assert_equals "$proto: whole challenge submission gets the AppSec verdict" 403 \
+        "$(whole_post $proto "$ENVOY_SLOW_URL/crowdsec-internal/challenge/submit?block=1")"
+    # Allowed only if AppSec received the body whole
+    assert_equals "$proto: whole challenge submission is released once allowed" 405 \
+        "$(whole_post $proto "$ENVOY_SLOW_URL/crowdsec-internal/challenge/submit")"
     # Once allowed, the origin response that was waiting is released
     assert_equals "$proto: challenge response is released once allowed" 405 \
         "$(slow_post $proto "$ENVOY_SLOW_URL/crowdsec-internal/challenge/submit")"
@@ -714,6 +728,20 @@ for proto in --http1.1 --http2-prior-knowledge; do
     assert_equals "$proto: allowed response body arrives whole" "200 100000" \
         "$(curl $proto -s -o /dev/null -w '%{http_code} %{size_download}' -m 20 "$ENVOY_SLOW_URL/bytes/100000")"
 done
+
+# Trailers end the request in a callback of their own, which must hold it as well
+assert_h2_trailer_status "HTTP/2: challenge submission ending in trailers gets the verdict" 403 \
+    'a=1&b=2' envoy-slowappsec '/crowdsec-internal/challenge/submit?block=1'
+assert_h2_trailer_status "HTTP/2: challenge submission ending in trailers is released" 405 \
+    'a=1&b=2' envoy-slowappsec /crowdsec-internal/challenge/submit
+
+# The client sees a block even when the origin was reached first, so ask the origin.
+# Allowed submissions are the precondition: they prove that it does log what it gets
+origin_log=$(docker compose logs slow-appsec 2>/dev/null | grep 'origin got /crowdsec-internal/' || true)
+assert_at_least "Allowed challenge submissions reach the origin (precondition)" 1 \
+    "$(printf '%s\n' "$origin_log" | grep -vc 'block=1' || true)"
+assert_equals "No blocked challenge submission reached the origin" 0 \
+    "$(printf '%s\n' "$origin_log" | grep -c 'block=1' || true)"
 
 # -----------------------------------------------------------
 # Results
