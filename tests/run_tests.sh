@@ -16,12 +16,35 @@ GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 NC='\033[0m'
 
+# An AppSec call that takes over two seconds is denied with a 403. On a busy runner that
+# fails the tests expecting a 200, and passes those expecting a 403 for the wrong reason,
+# so let AppSec finish earlier work first. The assertion itself is still sent only once
+APPSEC_SETTLES=1
+wait_for_appsec() {
+    [ "$APPSEC_SETTLES" = 1 ] || return 0
+    local fast=0
+    local deadline=$((SECONDS + 60))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        if curl -sf -o /dev/null -m 0.5 "$ENVOY_URL/get" 2>/dev/null; then
+            fast=$((fast + 1))
+            [ "$fast" -lt 3 ] || return 0
+        else
+            fast=0
+            sleep 0.5
+        fi
+    done
+    # Wait only once if it never settles, and let the assertions report what is wrong
+    echo -e "${YELLOW}AppSec is still slow after 60s, no longer waiting for it${NC}"
+    APPSEC_SETTLES=0
+}
+
 assert_status() {
     local description="$1"
     local expected="$2"
     shift 2
     TOTAL=$((TOTAL + 1))
 
+    wait_for_appsec
     local status
     status=$(curl -s -o /dev/null -w '%{http_code}' "$@" 2>/dev/null) || true
 
@@ -48,6 +71,7 @@ assert_body() {
 
     local tmp
     tmp=$(mktemp)
+    wait_for_appsec
     local status
     status=$(curl -s -o "$tmp" -w '%{http_code}' "$@" 2>/dev/null) || true
 
@@ -84,6 +108,7 @@ assert_trailer_status() {
     local body="$3"
     TOTAL=$((TOTAL + 1))
 
+    wait_for_appsec
     local status
     status=$(docker run --rm --network "$TRAILER_NETWORK" \
         -v "$(pwd)/trailer_client.py:/trailer_client.py:ro" \
@@ -112,6 +137,7 @@ assert_h2_trailer_status() {
     local path="${5:-/post}"
     TOTAL=$((TOTAL + 1))
 
+    wait_for_appsec
     local status
     status=$(docker run --rm --network "$TRAILER_NETWORK" \
         -e PIP_INDEX_URL -e PIP_TRUSTED_HOST \
@@ -375,6 +401,7 @@ echo ""
 # 1GB POST with SQLi in the first line — should block (403)
 TOTAL=$((TOTAL + 1))
 description="1GB POST with SQLi in first line"
+wait_for_appsec
 status=$( (printf "username=admin' OR 1=1--&data="; dd if=/dev/urandom bs=1M count=1024 status=none) \
     | curl -s -o /dev/null -w '%{http_code}' \
         -X POST "$ENVOY_URL/upload" \
@@ -391,6 +418,7 @@ fi
 # 1GB POST legitimate — should pass (200)
 TOTAL=$((TOTAL + 1))
 description="1GB POST legitimate payload"
+wait_for_appsec
 status=$(dd if=/dev/urandom bs=1M count=1024 status=none \
     | curl -s -o /dev/null -w '%{http_code}' \
         -X POST "$ENVOY_URL/upload" \
@@ -626,6 +654,8 @@ else
         "$ENVOY_LAPI_URL/get"
 
     docker compose stop crowdsec >/dev/null 2>&1 || true
+    # Down on purpose, and the tests after this section use the AppSec stub instead
+    APPSEC_SETTLES=0
     sleep 28
     assert_status "Ban self-expires with LAPI down and no delete received" 200 \
         -H "X-Forwarded-For: 7.7.7.7" \
@@ -742,6 +772,12 @@ assert_at_least "Allowed challenge submissions reach the origin (precondition)" 
     "$(printf '%s\n' "$origin_log" | grep -vc 'block=1' || true)"
 assert_equals "No blocked challenge submission reached the origin" 0 \
     "$(printf '%s\n' "$origin_log" | grep -c 'block=1' || true)"
+
+# Names the cause when a slow runner still got a 403 out of a timeout
+timeouts=$(docker compose logs envoy 2>/dev/null | grep -c 'AppSec request failed with status: 504' || true)
+if [ "$timeouts" != 0 ]; then
+    echo -e "${YELLOW}NOTE${NC} $timeouts AppSec call(s) timed out and were denied with a 403"
+fi
 
 # -----------------------------------------------------------
 # Results
